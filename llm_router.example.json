@@ -1,15 +1,6 @@
 {
   "deployments": [
     {
-      "name": "chat-grok-fast",
-      "model": "grok-4.20-fast",
-      "weight": 3,
-      "max_inflight": 2,
-      "timeout_s": 30,
-      "failure_threshold": 3,
-      "cooldown_s": 30
-    },
-    {
       "name": "chat-longcat-flash",
       "model": "LongCat-Flash-Chat",
       "weight": 2,
@@ -28,17 +19,8 @@
       "cooldown_s": 45
     },
     {
-      "name": "chat-gpt-oss2-120b",
-      "model": "gpt-oss2:120b",
-      "weight": 2,
-      "max_inflight": 1,
-      "timeout_s": 45,
-      "failure_threshold": 3,
-      "cooldown_s": 45
-    },
-    {
-      "name": "chat-llama-4-scout-17b",
-      "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+      "name": "chat-llama-4-maverick-17b",
+      "model": "meta/llama-4-maverick-17b-128e-instruct",
       "weight": 2,
       "max_inflight": 1,
       "timeout_s": 30,
@@ -46,22 +28,31 @@
       "cooldown_s": 30
     },
     {
-      "name": "chat-groq-compound",
-      "model": "groq/compound",
+      "name": "chat-qwen3-next-80b-instruct",
+      "model": "qwen/qwen3-next-80b-a3b-instruct",
       "weight": 1,
+      "max_inflight": 1,
+      "timeout_s": 45,
+      "failure_threshold": 3,
+      "cooldown_s": 45
+    },
+    {
+      "name": "chat-minimax-m25",
+      "model": "minimax-m2.5",
+      "weight": 2,
       "max_inflight": 1,
       "timeout_s": 45,
       "failure_threshold": 3,
       "cooldown_s": 30
     },
     {
-      "name": "chat-gpt-oss-20b",
-      "model": "gpt-oss:20b",
-      "weight": 3,
+      "name": "chat-nemotron-3-super",
+      "model": "nemotron-3-super",
+      "weight": 1,
       "max_inflight": 1,
-      "timeout_s": 25,
+      "timeout_s": 45,
       "failure_threshold": 3,
-      "cooldown_s": 20
+      "cooldown_s": 45
     },
     {
       "name": "ingest-longcat-flash",
@@ -82,8 +73,8 @@
       "cooldown_s": 45
     },
     {
-      "name": "ingest-gpt-oss2-120b",
-      "model": "gpt-oss2:120b",
+      "name": "ingest-qwen3-next-80b-instruct",
+      "model": "qwen/qwen3-next-80b-a3b-instruct",
       "weight": 2,
       "max_inflight": 1,
       "timeout_s": 60,
@@ -91,49 +82,13 @@
       "cooldown_s": 45
     },
     {
-      "name": "ingest-llama-4-scout-17b",
-      "model": "meta-llama/llama-4-scout-17b-16e-instruct",
-      "weight": 2,
-      "max_inflight": 1,
-      "timeout_s": 45,
-      "failure_threshold": 3,
-      "cooldown_s": 30
-    },
-    {
-      "name": "ingest-groq-compound",
-      "model": "groq/compound",
-      "weight": 1,
+      "name": "ingest-minimax-m25",
+      "model": "minimax-m2.5",
+      "weight": 3,
       "max_inflight": 1,
       "timeout_s": 60,
       "failure_threshold": 3,
       "cooldown_s": 30
-    },
-    {
-      "name": "ingest-deepseek-v4-flash",
-      "model": "deepseek-v4-flash",
-      "weight": 6,
-      "max_inflight": 2,
-      "timeout_s": 45,
-      "failure_threshold": 3,
-      "cooldown_s": 20
-    },
-    {
-      "name": "ingest-qwen3-next-80b",
-      "model": "qwen3-next:80b",
-      "weight": 2,
-      "max_inflight": 1,
-      "timeout_s": 60,
-      "failure_threshold": 3,
-      "cooldown_s": 45
-    },
-    {
-      "name": "ingest-qwen3-coder-next",
-      "model": "qwen3-coder-next",
-      "weight": 5,
-      "max_inflight": 2,
-      "timeout_s": 30,
-      "failure_threshold": 3,
-      "cooldown_s": 20
     }
   ],
   "scheduler": {
@@ -155,13 +110,12 @@
   "pools": {
     "chat": {
       "deployments": [
-        "chat-grok-fast",
         "chat-longcat-flash",
         "chat-gpt-oss-120b",
-        "chat-gpt-oss2-120b",
-        "chat-llama-4-scout-17b",
-        "chat-groq-compound",
-        "chat-gpt-oss-20b"
+        "chat-llama-4-maverick-17b",
+        "chat-qwen3-next-80b-instruct",
+        "chat-minimax-m25",
+        "chat-nemotron-3-super"
       ],
       "max_inflight": 6,
       "retry_budget": 1,
@@ -171,15 +125,12 @@
       "deployments": [
         "ingest-longcat-flash",
         "ingest-gpt-oss-120b",
-        "ingest-gpt-oss2-120b",
-        "ingest-llama-4-scout-17b",
-        "ingest-groq-compound",
-        "ingest-deepseek-v4-flash",
-        "ingest-qwen3-next-80b"
+        "ingest-qwen3-next-80b-instruct",
+        "ingest-minimax-m25"
       ],
       "max_inflight": 3,
       "retry_budget": 2,
-      "acquire_timeout_s": 15
+      "acquire_timeout_s": 60
     }
   }
 }

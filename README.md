@@ -399,10 +399,10 @@ python offline_ingest.py \
 
 仓库内置了 [llm_router.example.json](./llm_router.example.json)，已经按当前生产思路拆好了 `chat` 与 `ingest` 两个池：
 
-- `chat`：`grok-4.20-fast`、`LongCat-Flash-Chat`、`gpt-oss:120b`、`gpt-oss2:120b`、`meta-llama/llama-4-scout-17b-16e-instruct`、`groq/compound`、`gpt-oss:20b`
-- `ingest`：`LongCat-Flash-Chat`、`gpt-oss:120b`、`gpt-oss2:120b`、`meta-llama/llama-4-scout-17b-16e-instruct`、`groq/compound`、`deepseek-v4-flash`、`qwen3-next:80b`
-- `gpt-oss:20b` 当前仅保留在 `chat` 默认池；`llama-3.3-70b-versatile` 当前仅通过 ingest 合同、未进入默认 chat 池；`qwen3:32b` 与 `Qwen/Qwen3.5-4B` 因真实探针中的 thinking 污染、答案偏移或超时，暂未进入默认池。`gemma4:31b`、`step-3.5-flash`、`qwen-3-235b-a22b-instruct-2507`、`qwen/qwen3.5-122b-a10b`、`qwen3-coder:480b`、`qwen3-coder-next` 已因真实流量下的 `429/503/timeout` 或长尾超时从默认池移除。
-- 默认 scheduler 是保守动态版：`global_max_inflight=6`、`chat` 预留 `2` 个槽位、`ingest` 在 `2..3` 间自适应，而不是把 `chat` 与 `ingest` 永久硬切成两个静态上限。
+- `chat`：`LongCat-Flash-Chat`、`gpt-oss:120b`、`meta/llama-4-maverick-17b-128e-instruct`、`qwen/qwen3-next-80b-a3b-instruct`、`minimax-m2.5`、`nemotron-3-super`
+- `ingest`：`LongCat-Flash-Chat`、`gpt-oss:120b`、`qwen/qwen3-next-80b-a3b-instruct`、`minimax-m2.5`
+- `llama-3.3-70b-versatile` 当前仅通过 ingest 合同、未进入默认 chat 池；`qwen/qwen3-next-80b-a3b-instruct` 当前作为 `qwen-3-235b-a22b-instruct-2507` 的保守替代候选进入 `chat` / `ingest`，`meta/llama-4-maverick-17b-128e-instruct` 仅作为快速 `chat` fallback。`minimax-m2.5` 经真实探针进入 `chat` / `ingest`；`nemotron-3-super` 仅低权重进入 `chat`，因 ingest 长尾暂不进入入库池。`deepseek-v4-flash` 已按当前线上策略从默认 ingest 池下线。`qwen/qwen3-next-80b-a3b-thinking` 与 `qwen3-next:80b` 因 reasoning 内容和 ingest 长尾暂不进入默认池；`groq/compound`、`meta-llama/llama-4-scout-17b-16e-instruct`、`gpt-oss2:120b` 已因线上持续不可用从默认池清理；`grok-4.20-fast` 因当前网关在非流式请求下返回 `text/event-stream`，`gpt-oss:20b` 因当前网关返回 `503`，也不再作为默认 fallback。`nemotron-3-nano:30b` 因 chat 归因偏移和 ingest 表格叙述误填暂不进入默认池；`gemma4:31b` 因长尾延迟暂不进入默认池。`qwen3:32b` 与 `Qwen/Qwen3.5-4B` 因真实探针中的 thinking 污染、答案偏移或超时，暂未进入默认池。`step-3.5-flash`、`qwen-3-235b-a22b-instruct-2507`、`qwen/qwen3.5-122b-a10b`、`qwen3-coder:480b`、`qwen3-coder-next` 已因真实流量下的 `429/503/timeout` 或长尾超时从默认池移除。
+- 默认 scheduler 是保守动态版：`global_max_inflight=6`、`chat` 预留 `2` 个槽位、`ingest` 在 `2..3` 间自适应，而不是把 `chat` 与 `ingest` 永久硬切成两个静态上限。`ingest.acquire_timeout_s` 设为 `60`，避免批量回填遇到 40s+ LLM 长尾时还没拿到路由槽位就失败。
 
 推荐把它复制成生产文件后，在 `.env` 中只加一行：
 
@@ -426,22 +426,22 @@ router 会按固定完成事件数输出一次 pool 摘要，包含每个 deploy
 {
   "deployments": [
     {
-      "name": "chat-step-flash",
-      "model": "step-3.5-flash",
-      "weight": 6,
-      "max_inflight": 3,
+      "name": "chat-minimax-m25",
+      "model": "minimax-m2.5",
+      "weight": 2,
+      "max_inflight": 1,
       "timeout_s": 25,
       "failure_threshold": 3,
       "cooldown_s": 20
     },
     {
-      "name": "ingest-deepseek-v4-flash",
-      "model": "deepseek-v4-flash",
-      "weight": 6,
-      "max_inflight": 2,
-      "timeout_s": 45,
+      "name": "ingest-minimax-m25",
+      "model": "minimax-m2.5",
+      "weight": 3,
+      "max_inflight": 1,
+      "timeout_s": 60,
       "failure_threshold": 3,
-      "cooldown_s": 20
+      "cooldown_s": 30
     }
   ],
   "scheduler": {
@@ -462,16 +462,16 @@ router 会按固定完成事件数输出一次 pool 摘要，包含每个 deploy
   },
   "pools": {
     "chat": {
-      "deployments": ["chat-step-flash"],
+      "deployments": ["chat-minimax-m25"],
       "max_inflight": 6,
       "retry_budget": 1,
       "acquire_timeout_s": 3
     },
     "ingest": {
-      "deployments": ["ingest-deepseek-v4-flash"],
+      "deployments": ["ingest-minimax-m25"],
       "max_inflight": 3,
       "retry_budget": 2,
-      "acquire_timeout_s": 15
+      "acquire_timeout_s": 60
     }
   }
 }
