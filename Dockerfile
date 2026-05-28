@@ -26,7 +26,8 @@ COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install --index-url ${PIP_INDEX_URL} -r requirements.txt
 
-ENV HF_ENDPOINT=https://hf-mirror.com \
+ARG HF_ENDPOINT=https://huggingface.co
+ENV HF_ENDPOINT=${HF_ENDPOINT} \
     HF_HUB_ENABLE_HF_TRANSFER=0 \
     HF_HUB_DISABLE_XET=1 \
     FASTEMBED_CACHE_PATH=/app/model_cache \
@@ -35,12 +36,10 @@ ENV HF_ENDPOINT=https://hf-mirror.com \
 # Preload FastEmbed cache into image (keeps runtime cold-start low)
 ARG PRELOAD_FASTEMBED=1
 RUN mkdir -p ${FASTEMBED_CACHE_PATH}
-COPY model_cache/ ${FASTEMBED_CACHE_PATH}/
 COPY preload_models.py ./preload_models.py
 RUN --mount=type=cache,id=fastembed-cache-v2,target=/tmp/fastembed-cache \
     set -eux; \
     if [ "${PRELOAD_FASTEMBED}" = "1" ]; then \
-        cp -a ${FASTEMBED_CACHE_PATH}/. /tmp/fastembed-cache/; \
         FASTEMBED_CACHE_PATH=/tmp/fastembed-cache python preload_models.py; \
         cp -a /tmp/fastembed-cache/. ${FASTEMBED_CACHE_PATH}/; \
     else \

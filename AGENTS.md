@@ -70,7 +70,7 @@
   - `offline_ingest.py`：离线递归入库与进度跟踪。
   - `reset_qdrant.py`：危险重置集合。
 - `preload_models.py`：预下载 FastEmbed 稀疏模型。
-- `Dockerfile`：使用 BuildKit cache mount 缓存 `apt`、`pip` 与 FastEmbed 构建依赖，并可用本地 `model_cache` 加速模型预热。
+- `Dockerfile`：使用 BuildKit cache mount 缓存 `apt`、`pip` 与 FastEmbed 构建依赖；构建期默认从 `HF_ENDPOINT` 下载 BM42 到镜像内 `model_cache`，不依赖本地 `model_cache`。
 - `docker-compose.llama-embedding.yml`：可选覆盖文件，增加独立 `llama.cpp` Embedding 服务，默认运行 `highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 `api` 镜像，并把 API 切到 1024 维自托管检索栈。
 - `llm_router.example.json`：结构化 LLM router 示例，默认沿用现有 `LLM_API_BASE` / `LLM_API_KEY` 或 `OPENAI_*`，仅拆分模型池与路由策略。
 

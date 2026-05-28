@@ -12,6 +12,7 @@ __pycache__
 !.env.example
 
 qdrant_data
-model_cache/.locks
+model_cache/*
+!model_cache/.keep
 logs
 tmp

@@ -322,10 +322,14 @@ pytest -q
 - Dockerfile 构建层依赖 BuildKit cache mount 复用 `apt`、`pip` 与 FastEmbed 缓存；推荐本地构建时启用 `DOCKER_BUILDKIT=1`。
 - Docker 镜像内置 `HEALTHCHECK`，探测 `GET /health`。
 - 镜像内默认 `TZ=Asia/Shanghai`，并安装 `tzdata`；`docker-compose` 同步为 `api`/`qdrant` 注入 `TZ`。
-- 镜像构建阶段会优先复制本地 `model_cache`，再默认执行 `preload_models.py` 校验/补齐 BM42；临时快速构建可传 `--build-arg PRELOAD_FASTEMBED=0` 跳过。
+- 镜像构建阶段默认执行 `preload_models.py`，从 `HF_ENDPOINT`（默认 `https://huggingface.co`）下载并缓存 BM42；临时快速构建可传 `--build-arg PRELOAD_FASTEMBED=0` 跳过，国内构建可传 `--build-arg HF_ENDPOINT=https://hf-mirror.com`。
 - GitHub Actions（`.github/workflows/docker-publish.yml`）在 `main` 相关文件变更时自动推送镜像：
   - `highkay/stupidsimplerag:latest`
   - `highkay/stupidsimplerag:<commit_sha>`
+  - `highkay/stupidsimplerag:llama-embedding`
+  - `ghcr.io/highkay/stupidsimplerag:latest`
+  - `ghcr.io/highkay/stupidsimplerag:<commit_sha>`
+  - `ghcr.io/highkay/stupidsimplerag:llama-embedding`
 
 ## 迁移到 1024 维 Embedding
 
