@@ -71,7 +71,7 @@
   - `reset_qdrant.py`：危险重置集合。
 - `preload_models.py`：预下载 FastEmbed 稀疏模型。
 - `Dockerfile`：使用 BuildKit cache mount 缓存 `apt`、`pip` 与 FastEmbed 构建依赖；构建期默认从 `HF_ENDPOINT` 下载 BM42 到镜像内 `model_cache`，不依赖本地 `model_cache`。
-- `docker-compose.llama-embedding.yml`：可选覆盖文件，增加独立 `llama.cpp` Embedding 服务，默认运行 `highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 `api` 镜像，并把 API 切到 1024 维自托管检索栈。
+- `docker-compose.llama-embedding.yml`：可选覆盖文件，增加独立 `llama.cpp` Embedding 服务，默认运行 `ghcr.io/highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 `api` 镜像，并把 API 切到 1024 维自托管检索栈。
 - `llm_router.example.json`：结构化 LLM router 示例，默认沿用现有 `LLM_API_BASE` / `LLM_API_KEY` 或 `OPENAI_*`，拆分 `chat` / `ingest` 模型池；生产推荐 `ingest.acquire_timeout_s=60`，避免批量回填遇到 40s+ LLM 长尾时在拿到路由槽位前失败。
 
 ## 4. API 合同（当前实现）

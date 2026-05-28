@@ -6,6 +6,7 @@ on:
     paths:
       - "Dockerfile"
       - "docker-compose.yml"
+      - "docker-compose.llama-embedding.yml"
       - "requirements.txt"
       - "app/**"
       - ".github/workflows/docker-publish.yml"

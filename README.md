@@ -44,7 +44,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-默认 `docker-compose.yml` 使用镜像 `highkay/stupidsimplerag:latest`：
+默认 `docker-compose.yml` 使用镜像 `ghcr.io/highkay/stupidsimplerag:latest`：
 
 - API: `http://localhost:8005`（容器内 8000）
 - Qdrant: `http://localhost:6333`
@@ -61,7 +61,7 @@ docker compose -f docker-compose.yml -f docker-compose.llama-embedding.yml up -d
 - `EMBEDDING_GGUF_FILE`
 - `EMBEDDING_COLLECTION_NAME`（建议新集合，如 `financial_reports_jina_v5_1024`）
 
-该覆盖文件默认运行 `highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 API 镜像，避免生产机源码滞后时 `compose up` 回滚运行时；需要源码构建时应先确认 checkout 已同步，再显式执行 `docker compose build api`。Embedding 计算由 `ghcr.io/ggml-org/llama.cpp:server-vulkan` 独立服务承担。
+该覆盖文件默认运行 `ghcr.io/highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 API 镜像，避免生产机源码滞后时 `compose up` 回滚运行时；需要源码构建时应先确认 checkout 已同步，再显式执行 `docker compose build api`。Embedding 计算由 `ghcr.io/ggml-org/llama.cpp:server-vulkan` 独立服务承担。
 
 Vulkan 模式要求宿主机可用 `/dev/dri`，并且容器需加入 `video` group；覆盖文件已内置这些配置。
 
@@ -318,7 +318,7 @@ pytest -q
 ## Docker 与 CI
 
 - Dockerfile 使用 `python:3.13-slim`，启动命令为 Gunicorn + Uvicorn worker。
-- `docker-compose.yml` 维持基础 API + Qdrant 栈；`docker-compose.llama-embedding.yml` 以覆盖文件方式增加独立 `llama.cpp` Vulkan Embedding 服务，避免把模型塞进主镜像。
+- `docker-compose.yml` 维持基础 API + Qdrant 栈，默认使用 GHCR API 镜像；`docker-compose.llama-embedding.yml` 以覆盖文件方式增加独立 `llama.cpp` Vulkan Embedding 服务，避免把模型塞进主镜像。
 - Dockerfile 构建层依赖 BuildKit cache mount 复用 `apt`、`pip` 与 FastEmbed 缓存；推荐本地构建时启用 `DOCKER_BUILDKIT=1`。
 - Docker 镜像内置 `HEALTHCHECK`，探测 `GET /health`。
 - 镜像内默认 `TZ=Asia/Shanghai`，并安装 `tzdata`；`docker-compose` 同步为 `api`/`qdrant` 注入 `TZ`。
