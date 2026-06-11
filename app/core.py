@@ -593,9 +593,9 @@ class APIReranker(BaseNodePostprocessor):
              if not self._client:
                  logger.warning("Rerank disabled: OpenAI client not initialized")
 
-        if logger.isEnabledFor(logging.INFO):
+        if logger.isEnabledFor(logging.DEBUG):
              type_str = "rerank-endpoint" if self._use_rerank_endpoint else "openai-style"
-             logger.info(
+             logger.debug(
                 "APIReranker initialized type=%s url=%s top_n=%s model=%s timeout=%ss",
                 type_str,
                 self.api_url,
@@ -1303,11 +1303,11 @@ def get_query_engine(
     index = _get_index()
     top_k = int(os.getenv("TOP_K_RETRIEVAL", "100"))
     raw_rerank_n = os.getenv("TOP_N_RERANK", "20")
-    logger.info("get_query_engine: raw TOP_N_RERANK env=%s", raw_rerank_n)
+    logger.debug("get_query_engine: raw TOP_N_RERANK env=%s", raw_rerank_n)
     rerank_top_n = int(raw_rerank_n)
-    logger.info("get_query_engine: parsed rerank_top_n=%s", rerank_top_n)
+    logger.debug("get_query_engine: parsed rerank_top_n=%s", rerank_top_n)
     sparse_top_k = int(os.getenv("SPARSE_TOP_K", "12"))
-    logger.info("Creating query_engine with APIReranker(top_n=%s)", rerank_top_n)
+    logger.debug("Creating query_engine with APIReranker(top_n=%s)", rerank_top_n)
     any_set = {kw.strip().lower() for kw in (keywords_any or []) if kw and kw.strip()}
     all_set = {kw.strip().lower() for kw in (keywords_all or []) if kw and kw.strip()}
 
