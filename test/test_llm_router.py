@@ -1,26 +1,91 @@
-import json
-from pathlib import Path
-
 import pytest
 
 from app import openai_utils
 
 
-def test_build_llm_uses_purpose_specific_legacy_env(monkeypatch):
-    monkeypatch.delenv("LLM_ROUTER_CONFIG", raising=False)
-    monkeypatch.delenv("LLM_ROUTER_CONFIG_FILE", raising=False)
+def _reset_env_router(monkeypatch):
     monkeypatch.setattr(openai_utils, "_ROUTER_RUNTIME", None)
+    for key in (
+        "LLM_ROUTER_CONFIG",
+        "LLM_ROUTER_CONFIG_FILE",
+        "LLM_API_KEY",
+        "LLM_API_BASE",
+        "OPENAI_API_BASE",
+        "CHAT_LLM_MODEL",
+        "INGEST_LLM_MODEL",
+        "CHAT_LLM_API_KEY",
+        "INGEST_LLM_API_KEY",
+        "CHAT_LLM_API_BASE",
+        "INGEST_LLM_API_BASE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _delegate_models(llm):
+    return [delegate.model for delegate in llm._delegates_by_name.values()]
+
+
+def test_build_llm_uses_llm_model_as_single_available_source(monkeypatch):
+    _reset_env_router(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("LLM_MODEL", "chat-a,chat-b")
-    monkeypatch.setenv("INGEST_LLM_MODEL", "ingest-a,ingest-b")
-    monkeypatch.setenv("LLM_API_BASE", "http://chat.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "model-a,model-b")
+    monkeypatch.setenv("LLM_API_BASE", "http://gateway.example.com/v1")
+
+    chat_llm = openai_utils.build_llm(purpose="chat", temperature=0.1, context_window=4096)
+    ingest_llm = openai_utils.build_llm(purpose="ingest", temperature=0.1, context_window=4096)
+
+    assert isinstance(chat_llm, openai_utils.GatewayRoutedLLM)
+    assert isinstance(ingest_llm, openai_utils.GatewayRoutedLLM)
+    assert _delegate_models(chat_llm) == ["model-a", "model-b"]
+    assert _delegate_models(ingest_llm) == ["model-a", "model-b"]
+    assert all(
+        delegate.api_base == "http://gateway.example.com/v1"
+        for delegate in ingest_llm._delegates_by_name.values()
+    )
+
+
+def test_build_llm_accepts_purpose_subset_from_llm_model(monkeypatch):
+    _reset_env_router(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "model-a,model-b,model-c")
+    monkeypatch.setenv("CHAT_LLM_MODEL", "model-a,model-b")
+    monkeypatch.setenv("INGEST_LLM_MODEL", "model-c,model-a")
+    monkeypatch.setenv("CHAT_LLM_API_BASE", "http://chat.example.com/v1")
     monkeypatch.setenv("INGEST_LLM_API_BASE", "http://ingest.example.com/v1")
 
-    llm = openai_utils.build_llm(purpose="ingest", temperature=0.1, context_window=4096)
+    chat_llm = openai_utils.build_llm(purpose="chat", temperature=0.1, context_window=4096)
+    ingest_llm = openai_utils.build_llm(purpose="ingest", temperature=0.1, context_window=4096)
 
-    assert isinstance(llm, openai_utils.OpenAICompatibleLLM)
-    assert [delegate.model for delegate in llm._delegates] == ["ingest-a", "ingest-b"]
-    assert all(delegate.api_base == "http://ingest.example.com/v1" for delegate in llm._delegates)
+    assert _delegate_models(chat_llm) == ["model-a", "model-b"]
+    assert _delegate_models(ingest_llm) == ["model-c", "model-a"]
+    assert all(
+        delegate.api_base == "http://chat.example.com/v1"
+        for delegate in chat_llm._delegates_by_name.values()
+    )
+    assert all(
+        delegate.api_base == "http://ingest.example.com/v1"
+        for delegate in ingest_llm._delegates_by_name.values()
+    )
+
+
+def test_build_llm_rejects_purpose_model_outside_llm_model(monkeypatch):
+    _reset_env_router(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "model-a")
+    monkeypatch.setenv("INGEST_LLM_MODEL", "model-b")
+
+    with pytest.raises(ValueError, match="INGEST_LLM_MODEL.*LLM_MODEL"):
+        openai_utils.build_llm(purpose="ingest", temperature=0.1, context_window=4096)
+
+
+def test_build_llm_rejects_removed_json_router_env(monkeypatch):
+    _reset_env_router(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "model-a")
+    monkeypatch.setenv("LLM_ROUTER_CONFIG_FILE", "./llm_router.json")
+
+    with pytest.raises(RuntimeError, match="LLM_ROUTER_CONFIG_FILE.*no longer supported"):
+        openai_utils.build_llm(purpose="chat", temperature=0.1, context_window=4096)
 
 
 def test_router_runtime_opens_circuit_and_skips_failed_deployment():
@@ -114,8 +179,18 @@ def test_router_runtime_reserves_chat_capacity_from_ingest():
                 },
             ],
             "pools": {
-                "chat": {"deployments": ["chat-primary"], "max_inflight": 2, "retry_budget": 1, "acquire_timeout_s": 0.05},
-                "ingest": {"deployments": ["ingest-primary"], "max_inflight": 3, "retry_budget": 1, "acquire_timeout_s": 0.05},
+                "chat": {
+                    "deployments": ["chat-primary"],
+                    "max_inflight": 2,
+                    "retry_budget": 1,
+                    "acquire_timeout_s": 0.05,
+                },
+                "ingest": {
+                    "deployments": ["ingest-primary"],
+                    "max_inflight": 3,
+                    "retry_budget": 1,
+                    "acquire_timeout_s": 0.05,
+                },
             },
             "scheduler": {
                 "global_max_inflight": 3,
@@ -150,7 +225,12 @@ def test_router_runtime_adaptive_ingest_limit_grows_after_clean_successes():
                 },
             ],
             "pools": {
-                "ingest": {"deployments": ["ingest-primary"], "max_inflight": 4, "retry_budget": 1, "acquire_timeout_s": 0.05},
+                "ingest": {
+                    "deployments": ["ingest-primary"],
+                    "max_inflight": 4,
+                    "retry_budget": 1,
+                    "acquire_timeout_s": 0.05,
+                },
             },
             "scheduler": {
                 "adaptive_by_purpose": {
@@ -195,7 +275,12 @@ def test_router_runtime_adaptive_ingest_limit_shrinks_after_retryable_failure():
                 },
             ],
             "pools": {
-                "ingest": {"deployments": ["ingest-primary"], "max_inflight": 4, "retry_budget": 1, "acquire_timeout_s": 0.05},
+                "ingest": {
+                    "deployments": ["ingest-primary"],
+                    "max_inflight": 4,
+                    "retry_budget": 1,
+                    "acquire_timeout_s": 0.05,
+                },
             },
             "scheduler": {
                 "adaptive_by_purpose": {
@@ -220,93 +305,3 @@ def test_router_runtime_adaptive_ingest_limit_shrinks_after_retryable_failure():
     runtime.release_failure_sync(second, 0.1, RuntimeError("429 Too Many Requests"))
 
     assert runtime._pool_states["ingest"].adaptive_limit == 1
-
-
-def test_build_llm_uses_router_config_file_for_purpose_pools(monkeypatch, tmp_path):
-    config_path = tmp_path / "llm_router.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "deployments": [
-                    {
-                        "name": "chat-primary",
-                        "model": "grok-4.20-fast",
-                        "api_base": "http://gateway.example.com/v1",
-                        "weight": 4,
-                        "max_inflight": 2,
-                    },
-                    {
-                        "name": "ingest-primary",
-                        "model": "LongCat-Flash-Chat",
-                        "api_base": "http://gateway.example.com/v1",
-                        "weight": 2,
-                        "max_inflight": 1,
-                    },
-                ],
-                "pools": {
-                    "chat": {"deployments": ["chat-primary"], "max_inflight": 4, "retry_budget": 1},
-                    "ingest": {"deployments": ["ingest-primary"], "max_inflight": 2, "retry_budget": 2},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("LLM_ROUTER_CONFIG_FILE", str(config_path))
-    monkeypatch.setattr(openai_utils, "_ROUTER_RUNTIME", None)
-
-    chat_llm = openai_utils.build_llm(purpose="chat", temperature=0.1, context_window=4096)
-    ingest_llm = openai_utils.build_llm(purpose="ingest", temperature=0.1, context_window=4096)
-
-    assert isinstance(chat_llm, openai_utils.GatewayRoutedLLM)
-    assert isinstance(ingest_llm, openai_utils.GatewayRoutedLLM)
-    assert sorted(chat_llm._delegates_by_name) == ["chat-primary"]
-    assert sorted(ingest_llm._delegates_by_name) == ["ingest-primary"]
-
-
-def test_example_router_config_inherits_shared_gateway_env(monkeypatch):
-    example_path = Path(__file__).resolve().parents[1] / "llm_router.example.json"
-    payload = json.loads(example_path.read_text(encoding="utf-8"))
-
-    monkeypatch.setenv("LLM_API_BASE", "http://gateway.example.com/v1")
-    monkeypatch.setenv("LLM_API_KEY", "sk-shared")
-    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-
-    config = openai_utils.LLMRouterConfig.model_validate(payload)
-    runtime = openai_utils.LLMRouterRuntime(config)
-    chat_llm = openai_utils.GatewayRoutedLLM(
-        router=runtime,
-        purpose="chat",
-        temperature=0.1,
-        context_window=4096,
-    )
-    ingest_llm = openai_utils.GatewayRoutedLLM(
-        router=runtime,
-        purpose="ingest",
-        temperature=0.1,
-        context_window=4096,
-    )
-
-    assert sorted(chat_llm._delegates_by_name) == sorted(
-        payload["pools"]["chat"]["deployments"]
-    )
-    assert sorted(ingest_llm._delegates_by_name) == sorted(
-        payload["pools"]["ingest"]["deployments"]
-    )
-    assert all(
-        delegate.api_base == "http://gateway.example.com/v1"
-        for delegate in chat_llm._delegates_by_name.values()
-    )
-    assert all(
-        delegate.api_base == "http://gateway.example.com/v1"
-        for delegate in ingest_llm._delegates_by_name.values()
-    )
-    assert all(
-        delegate.api_key == "sk-shared"
-        for delegate in chat_llm._delegates_by_name.values()
-    )
-    assert all(
-        delegate.api_key == "sk-shared"
-        for delegate in ingest_llm._delegates_by_name.values()
-    )

@@ -40,6 +40,7 @@ from app.models import (
     TextIngestRequest,
     DocumentInfo,
 )
+from app.openai_utils import get_llm_model_summary
 from app.time_utils import APP_TIMEZONE, datetime_from_epoch, now_in_app_tz
 from app.utils import get_node_metadata
 
@@ -972,8 +973,12 @@ async def dashboard_page(request: Request) -> HTMLResponse:
         "maxsize": CACHE.maxsize,
         "ttl": getattr(CACHE, "ttl", 0),
     }
+    llm_summary = get_llm_model_summary()
     config_snapshot = {
-        "llm_model": os.getenv("LLM_MODEL", "unknown"),
+        "llm_model": (
+            f"chat={','.join(llm_summary['chat'])}; "
+            f"ingest={','.join(llm_summary['ingest'])}"
+        ),
         "embedding_model": os.getenv("EMBEDDING_MODEL", "unknown"),
         "rerank_model": os.getenv("RERANK_MODEL", "unknown"),
         "collection_name": metrics.get("collection_name"),

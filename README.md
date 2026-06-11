@@ -245,16 +245,16 @@ curl -X POST http://localhost:8000/chat \
 ### 核心配置
 
 - `LLM_MODEL`, `OPENAI_API_KEY`, `OPENAI_API_BASE`
-- `CHAT_LLM_MODEL`, `INGEST_LLM_MODEL`（可选；分别覆盖在线查询与入库分析的模型池，仍兼容逗号分隔轮询）
+- `CHAT_LLM_MODEL`, `INGEST_LLM_MODEL`（可选；只能从 `LLM_MODEL` 中选择子集和顺序，不能引入新的模型来源）
 - `CHAT_LLM_API_BASE`, `CHAT_LLM_API_KEY`, `INGEST_LLM_API_BASE`, `INGEST_LLM_API_KEY`（可选；为 chat / ingest 指向不同 gateway group）
-- `LLM_ROUTER_CONFIG`, `LLM_ROUTER_CONFIG_FILE`, `LLM_ROUTER_STATS_INTERVAL`（可选；启用结构化 router，支持权重、熔断、purpose 分池；`LLM_ROUTER_STATS_INTERVAL` 控制周期性 deployment 摘要日志）
+- `LLM_ROUTER_STATS_INTERVAL`（可选；控制模型池周期性 deployment 摘要日志）
 - `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_API_BASE`, `EMBEDDING_DIM`, `EMBEDDING_TIMEOUT`
 - `EMBEDDING_MAX_INPUT_TOKENS`（可选；自托管 embedding 的最终单输入 token 预算，未显式设置时按 `EMBEDDING_CONTEXT_WINDOW` 和 `EMBEDDING_SERVER_PARALLEL` 推导）
 - `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_DOCUMENT_PREFIX`（为空时保持旧行为；Jina retrieval 建议分别设为 `Query:` / `Document:`）
 - `RERANK_API_URL`, `RERANK_API_KEY`, `RERANK_MODEL`
 - `QDRANT_HOST`, `QDRANT_PORT`, `QDRANT_URL`, `QDRANT_API_KEY`, `COLLECTION_NAME`
 - `API_PUBLIC_PORT`, `QDRANT_PUBLIC_PORT`, `API_IMAGE_TAG`
-- `GUNICORN_WORKERS`, `GUNICORN_THREADS`（结构化 router 建议先用 `1` 个 worker，避免进程内熔断状态分裂）
+- `GUNICORN_WORKERS`, `GUNICORN_THREADS`
 - `EMBEDDING_PUBLIC_PORT`, `EMBEDDING_GGUF_HOST_PATH`, `EMBEDDING_GGUF_FILE`
 - `SELF_HOSTED_EMBEDDING_MODEL`, `SELF_HOSTED_EMBEDDING_DIM`, `EMBEDDING_COLLECTION_NAME`
 - `APP_TIMEZONE`（默认 `Asia/Shanghai`）、`TZ`（容器系统时区，建议与 `APP_TIMEZONE` 一致）
@@ -380,37 +380,38 @@ python offline_ingest.py \
 
 ## LLM 路由
 
-当前代码支持两种 LLM 路由模式：
-
-1. 兼容模式
-- 使用 `LLM_MODEL=a,b,c` 时，仍走旧的进程内轮询。
-- 可选地改为 `CHAT_LLM_MODEL` / `INGEST_LLM_MODEL`，把在线查询与入库分析拆成两个独立模型池。
-
-2. 结构化 router 模式
-- 通过 `LLM_ROUTER_CONFIG` 或 `LLM_ROUTER_CONFIG_FILE` 启用。
-- 若 deployment 未显式写 `api_base` / `api_key_env`，会继续沿用现有的 `LLM_API_BASE` / `LLM_API_KEY`，再回退到 `OPENAI_API_BASE` / `OPENAI_API_KEY`。
-- router 支持：
-  - `chat` / `ingest` purpose 分池
-  - deployment 权重
-  - least-inflight 选路
-  - 对 `429` / `503` / timeout 的熔断与 cooldown
-  - pool 级并发上限与 retry budget
-  - 可选 scheduler：全局并发预算、按 purpose 预留槽位、按 pool 的自适应并发窗口
-
-仓库内置了 [llm_router.example.json](./llm_router.example.json)，已经按当前生产思路拆好了 `chat` 与 `ingest` 两个池：
-
-- `chat`：`LongCat-Flash-Chat`、`gpt-oss:120b`、`meta/llama-4-maverick-17b-128e-instruct`、`qwen/qwen3-next-80b-a3b-instruct`、`minimax-m2.5`、`nemotron-3-super`
-- `ingest`：`LongCat-Flash-Chat`、`gpt-oss:120b`、`qwen/qwen3-next-80b-a3b-instruct`、`minimax-m2.5`
-- `llama-3.3-70b-versatile` 当前仅通过 ingest 合同、未进入默认 chat 池；`qwen/qwen3-next-80b-a3b-instruct` 当前作为 `qwen-3-235b-a22b-instruct-2507` 的保守替代候选进入 `chat` / `ingest`，`meta/llama-4-maverick-17b-128e-instruct` 仅作为快速 `chat` fallback。`minimax-m2.5` 经真实探针进入 `chat` / `ingest`；`nemotron-3-super` 仅低权重进入 `chat`，因 ingest 长尾暂不进入入库池。`deepseek-v4-flash` 已按当前线上策略从默认 ingest 池下线。`qwen/qwen3-next-80b-a3b-thinking` 与 `qwen3-next:80b` 因 reasoning 内容和 ingest 长尾暂不进入默认池；`groq/compound`、`meta-llama/llama-4-scout-17b-16e-instruct`、`gpt-oss2:120b` 已因线上持续不可用从默认池清理；`grok-4.20-fast` 因当前网关在非流式请求下返回 `text/event-stream`，`gpt-oss:20b` 因当前网关返回 `503`，也不再作为默认 fallback。`nemotron-3-nano:30b` 因 chat 归因偏移和 ingest 表格叙述误填暂不进入默认池；`gemma4:31b` 因长尾延迟暂不进入默认池。`qwen3:32b` 与 `Qwen/Qwen3.5-4B` 因真实探针中的 thinking 污染、答案偏移或超时，暂未进入默认池。`step-3.5-flash`、`qwen-3-235b-a22b-instruct-2507`、`qwen/qwen3.5-122b-a10b`、`qwen3-coder:480b`、`qwen3-coder-next` 已因真实流量下的 `429/503/timeout` 或长尾超时从默认池移除。
-- 默认 scheduler 是保守动态版：`global_max_inflight=6`、`chat` 预留 `2` 个槽位、`ingest` 在 `2..3` 间自适应，而不是把 `chat` 与 `ingest` 永久硬切成两个静态上限。`ingest.acquire_timeout_s` 设为 `60`，避免批量回填遇到 40s+ LLM 长尾时还没拿到路由槽位就失败。
-
-推荐把它复制成生产文件后，在 `.env` 中只加一行：
+外部配置只保留一个模型来源：`LLM_MODEL`。
 
 ```env
-LLM_ROUTER_CONFIG_FILE=./llm_router.json
+LLM_MODEL=model-a,model-b,model-c
 ```
 
-若仍使用旧的多 worker Gunicorn，权重和熔断状态会按 worker 分裂；当前推荐把 `GUNICORN_WORKERS` 控制为 `1`，先保证 router 状态单一且可预测。
+运行时会自动从 `LLM_MODEL` 生成 `chat` 与 `ingest` 两个模型池，并保留 least-inflight 选路、可重试错误熔断、pool 并发上限、retry budget、`chat` 预留槽位和 `ingest` 自适应并发窗口。默认规则：
+
+- `chat` 使用 `LLM_MODEL` 全量列表，pool 上限最多 `6`，获取槽位超时 `3s`，最多重试 `1` 个其它 deployment。
+- `ingest` 使用 `LLM_MODEL` 全量列表，pool 上限最多 `3`，获取槽位超时 `60s`，最多重试 `2` 个其它 deployment。
+- 每个 deployment 默认 `max_inflight=1`，避免单个模型别名被并发打穿。
+- 当同时存在 `chat` 与 `ingest` 池时，全局预算最多 `6`，并给 `chat` 预留最多 `2` 个槽位。
+- `ingest` 池在容量大于等于 `2` 时启用自适应窗口，默认在 `2..3` 间根据成功率与长尾延迟上探或回落。
+
+如果要拆分用途，只能从 `LLM_MODEL` 中选择子集和顺序：
+
+```env
+LLM_MODEL=model-a,model-b,model-c
+CHAT_LLM_MODEL=model-a,model-b
+INGEST_LLM_MODEL=model-c,model-a
+```
+
+`CHAT_LLM_MODEL` / `INGEST_LLM_MODEL` 中出现未列入 `LLM_MODEL` 的模型时，应用会在启动或构建 LLM 时直接报错。这样可以保证线上 `.env` 里只有一个“可用模型来源”，不会出现多个入口互相覆盖。
+
+如需让不同 purpose 指向不同 gateway group，可继续使用：
+
+```env
+CHAT_LLM_API_BASE=http://chat-gateway.example.com/v1
+INGEST_LLM_API_BASE=http://ingest-gateway.example.com/v1
+```
+
+旧的 `LLM_ROUTER_CONFIG` 与 `LLM_ROUTER_CONFIG_FILE` 已移除。若环境中仍设置这两个变量，应用会 fail-fast，提示改用 `LLM_MODEL` 与可选 purpose 子集变量。
 
 如需观察真实流量下各 deployment 的表现，可临时设置：
 
@@ -418,72 +419,7 @@ LLM_ROUTER_CONFIG_FILE=./llm_router.json
 LLM_ROUTER_STATS_INTERVAL=8
 ```
 
-router 会按固定完成事件数输出一次 pool 摘要，包含每个 deployment 的累计请求数、成功数、失败数、可重试失败数、EWMA 延迟、熔断状态与最近错误。
-
-示例片段：
-
-```json
-{
-  "deployments": [
-    {
-      "name": "chat-minimax-m25",
-      "model": "minimax-m2.5",
-      "weight": 2,
-      "max_inflight": 1,
-      "timeout_s": 25,
-      "failure_threshold": 3,
-      "cooldown_s": 20
-    },
-    {
-      "name": "ingest-minimax-m25",
-      "model": "minimax-m2.5",
-      "weight": 3,
-      "max_inflight": 1,
-      "timeout_s": 60,
-      "failure_threshold": 3,
-      "cooldown_s": 30
-    }
-  ],
-  "scheduler": {
-    "global_max_inflight": 6,
-    "reserved_by_purpose": {
-      "chat": 2
-    },
-    "adaptive_by_purpose": {
-      "ingest": {
-        "enabled": true,
-        "min_inflight": 2,
-        "max_inflight": 3,
-        "increase_every": 8,
-        "latency_threshold_ms": 30000,
-        "decrease_step": 1
-      }
-    }
-  },
-  "pools": {
-    "chat": {
-      "deployments": ["chat-minimax-m25"],
-      "max_inflight": 6,
-      "retry_budget": 1,
-      "acquire_timeout_s": 3
-    },
-    "ingest": {
-      "deployments": ["ingest-minimax-m25"],
-      "max_inflight": 3,
-      "retry_budget": 2,
-      "acquire_timeout_s": 60
-    }
-  }
-}
-```
-
-建议的初始策略：
-
-- `chat` 池维持较高 ceiling，但通过 `scheduler.reserved_by_purpose` 给在线请求留硬保底，而不是简单假设真实 chat 流量会长期打满。
-- `ingest` 池更适合做成“基础并发 + 自适应上探”；当前默认是 `min_inflight=2`、`max_inflight=3`，在最近窗口持续成功且长尾稳定时才逐步升档。
-- 大模型或慢模型给更低 `weight` 与更小 `max_inflight`，让它们只在有余量时承接流量。
-- 如果某个 gateway alias 后面其实还是同一组 provider/key，router 只能减少抖动与失败放大，不能凭空创造 RPM。
-- 如果 embedding/GPU 已经是热路径，调大全局预算不会免费提升吞吐；先看 router EWMA 与 embedding 时延，再决定是否把 `global_max_inflight` 从 `6` 往上探。
+模型池会按固定完成事件数输出一次摘要，包含每个 deployment 的累计请求数、成功数、失败数、可重试失败数、EWMA 延迟、熔断状态与最近错误。
 
 ## 关联文档
 

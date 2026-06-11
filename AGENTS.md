@@ -59,8 +59,8 @@
 
 - `app/openai_utils.py`
   - API key/base 分派逻辑。
-  - `OpenAICompatibleLLM` 支持多模型逗号轮询。
-  - `build_llm()` / `GatewayRoutedLLM` 支持 `chat` / `ingest` purpose 分池、权重、least-inflight、熔断，以及可选的 scheduler（全局并发预算 / 预留槽位 / 自适应 pool limit）。
+  - `LLM_MODEL` 是唯一可用模型来源；`CHAT_LLM_MODEL` / `INGEST_LLM_MODEL` 只能从中选择子集和顺序。
+  - `build_llm()` / `GatewayRoutedLLM` 会从环境自动生成 `chat` / `ingest` purpose 分池，支持 least-inflight、熔断，以及内部 scheduler（全局并发预算 / 预留槽位 / 自适应 pool limit）。
 
 - `app/utils.py`
   - 文件名日期提取：时间戳、`YYYYMMDD`、`MMDD`、两位年份兜底。
@@ -72,7 +72,6 @@
 - `preload_models.py`：预下载 FastEmbed 稀疏模型。
 - `Dockerfile`：使用 BuildKit cache mount 缓存 `apt`、`pip` 与 FastEmbed 构建依赖；构建期默认从 `HF_ENDPOINT` 下载 BM42 到镜像内 `model_cache`，不依赖本地 `model_cache`。
 - `docker-compose.llama-embedding.yml`：可选覆盖文件，增加独立 `llama.cpp` Embedding 服务，默认运行 `ghcr.io/highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 `api` 镜像，并把 API 切到 1024 维自托管检索栈。
-- `llm_router.example.json`：结构化 LLM router 示例，默认沿用现有 `LLM_API_BASE` / `LLM_API_KEY` 或 `OPENAI_*`，拆分 `chat` / `ingest` 模型池；生产推荐 `ingest.acquire_timeout_s=60`，避免批量回填遇到 40s+ LLM 长尾时在拿到路由槽位前失败。
 
 ## 4. API 合同（当前实现）
 
@@ -182,10 +181,12 @@
 - `LLM_MODEL`, `OPENAI_API_KEY`, `OPENAI_API_BASE`
 - `CHAT_LLM_MODEL`, `INGEST_LLM_MODEL`
 - `CHAT_LLM_API_BASE`, `CHAT_LLM_API_KEY`, `INGEST_LLM_API_BASE`, `INGEST_LLM_API_KEY`
-- `LLM_ROUTER_CONFIG`, `LLM_ROUTER_CONFIG_FILE`, `LLM_ROUTER_STATS_INTERVAL`
+- `LLM_ROUTER_STATS_INTERVAL`
 - `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_API_BASE`, `EMBEDDING_DIM`, `EMBEDDING_TIMEOUT`
 - `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_DOCUMENT_PREFIX`
 - `RERANK_API_URL`, `RERANK_API_BASE`, `RERANK_API_KEY`, `RERANK_MODEL`, `RERANK_TIMEOUT`, `RERANK_RETURN_DOCUMENTS`
+
+补充：`LLM_ROUTER_CONFIG` / `LLM_ROUTER_CONFIG_FILE` 已移除；代码只会读取它们用于 fail-fast，不能再作为配置入口。
 
 2. 检索策略
 - `TOP_K_RETRIEVAL`, `TOP_N_RERANK`, `FINAL_TOP_K`, `SPARSE_TOP_K`, `TIME_DECAY_RATE`

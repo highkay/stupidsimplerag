@@ -1,11 +1,9 @@
 import asyncio
-import json
 import logging
 import os
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -18,9 +16,23 @@ from llama_index.llms.openai import OpenAI as LlamaOpenAI
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+_ROUTED_PURPOSES = ("chat", "ingest")
+_REMOVED_ROUTER_CONFIG_ENVS = ("LLM_ROUTER_CONFIG", "LLM_ROUTER_CONFIG_FILE")
 _PURPOSE_DEFAULTS = {
-    "chat": {"max_inflight": 6, "acquire_timeout_s": 3.0, "retry_budget": 1},
-    "ingest": {"max_inflight": 2, "acquire_timeout_s": 15.0, "retry_budget": 2},
+    "chat": {
+        "max_inflight": 6,
+        "acquire_timeout_s": 3.0,
+        "retry_budget": 1,
+        "timeout_s": 45.0,
+        "cooldown_s": 30.0,
+    },
+    "ingest": {
+        "max_inflight": 3,
+        "acquire_timeout_s": 60.0,
+        "retry_budget": 2,
+        "timeout_s": 60.0,
+        "cooldown_s": 45.0,
+    },
 }
 
 
@@ -69,16 +81,42 @@ def get_openai_kwargs(kind: Optional[str] = None) -> dict:
     return kwargs
 
 
-def _resolve_purpose_llm_model(purpose: Optional[str]) -> Optional[str]:
-    candidates: List[str] = []
-    if purpose:
-        candidates.append(f"{purpose.upper()}_LLM_MODEL")
-    candidates.append("LLM_MODEL")
-    for env_key in candidates:
-        value = _env(env_key)
-        if value:
-            return value
-    return None
+def _split_model_list(value: Optional[str]) -> List[str]:
+    models: List[str] = []
+    seen: set[str] = set()
+    for item in (value or "").split(","):
+        model = item.strip()
+        if not model or model in seen:
+            continue
+        models.append(model)
+        seen.add(model)
+    return models
+
+
+def _resolve_available_llm_models() -> List[str]:
+    models = _split_model_list(_env("LLM_MODEL"))
+    if not models:
+        raise ValueError("LLM_MODEL must contain at least one model")
+    return models
+
+
+def _resolve_purpose_llm_models(purpose: str, available_models: List[str]) -> List[str]:
+    env_key = f"{purpose.upper()}_LLM_MODEL"
+    configured = _env(env_key)
+    if not configured:
+        return list(available_models)
+
+    selected = _split_model_list(configured)
+    if not selected:
+        raise ValueError(f"{env_key} is set but does not contain any model")
+
+    available = set(available_models)
+    unknown = [model for model in selected if model not in available]
+    if unknown:
+        raise ValueError(
+            f"{env_key} can only select models already listed in LLM_MODEL; unknown: {', '.join(unknown)}"
+        )
+    return selected
 
 
 def _resolve_purpose_llm_api_base(purpose: Optional[str]) -> str:
@@ -91,18 +129,6 @@ def _resolve_purpose_llm_api_base(purpose: Optional[str]) -> str:
         if value:
             return value.rstrip("/")
     return "https://api.openai.com/v1"
-
-
-def _resolve_purpose_llm_api_key(purpose: Optional[str]) -> Optional[str]:
-    candidates: List[str] = []
-    if purpose:
-        candidates.append(f"{purpose.upper()}_LLM_API_KEY")
-    candidates.extend(["LLM_API_KEY", "OPENAI_API_KEY"])
-    for env_key in candidates:
-        value = _env(env_key)
-        if value:
-            return value
-    return None
 
 
 class LLMDeploymentConfig(BaseModel):
@@ -124,7 +150,9 @@ class LLMDeploymentConfig(BaseModel):
 
     def resolved_api_key(self) -> Optional[str]:
         if self.api_key_env:
-            return _env(self.api_key_env)
+            value = _env(self.api_key_env)
+            if value:
+                return value
         return _resolve_api_key("LLM")
 
 
@@ -202,6 +230,78 @@ class LLMRouterConfig(BaseModel):
                     f"llm router adaptive pool {purpose!r} min_inflight={adaptive.min_inflight} exceeds ceiling={ceiling}"
                 )
         return self
+
+
+def _deployment_name(purpose: str, index: int, model: str) -> str:
+    safe = "".join(ch if ch.isalnum() else "-" for ch in model.lower()).strip("-")
+    safe = "-".join(part for part in safe.split("-") if part)
+    return f"{purpose}-{index + 1}-{safe or 'model'}"
+
+
+def _build_env_router_config() -> LLMRouterConfig:
+    available_models = _resolve_available_llm_models()
+    deployments: List[LLMDeploymentConfig] = []
+    pools: Dict[str, LLMPoolConfig] = {}
+
+    for purpose in _ROUTED_PURPOSES:
+        purpose_models = _resolve_purpose_llm_models(purpose, available_models)
+        defaults = _PURPOSE_DEFAULTS[purpose]
+        deployment_names: List[str] = []
+        for index, model in enumerate(purpose_models):
+            deployment = LLMDeploymentConfig(
+                name=_deployment_name(purpose, index, model),
+                model=model,
+                api_base=_resolve_purpose_llm_api_base(purpose),
+                api_key_env=f"{purpose.upper()}_LLM_API_KEY",
+                weight=1,
+                max_inflight=1,
+                timeout_s=float(defaults["timeout_s"]),
+                failure_threshold=3,
+                cooldown_s=float(defaults["cooldown_s"]),
+                purposes=[purpose],
+            )
+            deployments.append(deployment)
+            deployment_names.append(deployment.name)
+
+        pool_max = max(1, min(int(defaults["max_inflight"]), len(deployment_names)))
+        retry_budget = min(int(defaults["retry_budget"]), max(len(deployment_names) - 1, 0))
+        pools[purpose] = LLMPoolConfig(
+            deployments=deployment_names,
+            max_inflight=pool_max,
+            retry_budget=retry_budget,
+            acquire_timeout_s=float(defaults["acquire_timeout_s"]),
+        )
+
+    scheduler = LLMRouterSchedulerConfig()
+    if "chat" in pools and "ingest" in pools:
+        total_capacity = sum(pool.max_inflight for pool in pools.values())
+        scheduler.global_max_inflight = min(6, max(1, total_capacity))
+
+        chat_reserved = min(2, pools["chat"].max_inflight, scheduler.global_max_inflight)
+        if chat_reserved > 0:
+            scheduler.reserved_by_purpose["chat"] = chat_reserved
+
+        ingest_pool = pools["ingest"]
+        if ingest_pool.max_inflight >= 2:
+            scheduler.adaptive_by_purpose["ingest"] = LLMAdaptivePoolConfig(
+                enabled=True,
+                min_inflight=min(2, ingest_pool.max_inflight),
+                max_inflight=min(3, ingest_pool.max_inflight),
+                increase_every=8,
+                latency_threshold_ms=30000.0,
+                decrease_step=1,
+            )
+
+    return LLMRouterConfig(deployments=deployments, pools=pools, scheduler=scheduler)
+
+
+def get_llm_model_summary() -> Dict[str, List[str]]:
+    available_models = _resolve_available_llm_models()
+    return {
+        "available": available_models,
+        "chat": _resolve_purpose_llm_models("chat", available_models),
+        "ingest": _resolve_purpose_llm_models("ingest", available_models),
+    }
 
 
 @dataclass
@@ -707,7 +807,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
     async def _route_async(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         errors: list[Exception] = []
         tried: set[str] = set()
-        attempts = self._retry_budget + 1
+        attempts = min(self._retry_budget + 1, max(1, len(self._delegates_by_name)))
         for _ in range(attempts):
             lease = await self._router.acquire(self._purpose, exclude=tried)
             tried.add(lease.deployment_name)
@@ -727,7 +827,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
     def _route_sync(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         errors: list[Exception] = []
         tried: set[str] = set()
-        attempts = self._retry_budget + 1
+        attempts = min(self._retry_budget + 1, max(1, len(self._delegates_by_name)))
         for _ in range(attempts):
             lease = self._router.acquire_sync(self._purpose, exclude=tried)
             tried.add(lease.deployment_name)
@@ -769,32 +869,28 @@ class GatewayRoutedLLM(LlamaOpenAI):
         return self._route_sync("stream_complete", *args, **kwargs)
 
 
-def _load_router_payload() -> Optional[dict]:
-    inline = _env("LLM_ROUTER_CONFIG")
-    if inline:
-        return json.loads(inline)
-
-    file_path = _env("LLM_ROUTER_CONFIG_FILE")
-    if not file_path:
-        return None
-    payload = Path(file_path).read_text(encoding="utf-8")
-    return json.loads(payload)
-
-
 _ROUTER_RUNTIME: Optional[LLMRouterRuntime] = None
 
 
-def get_llm_router_runtime() -> Optional[LLMRouterRuntime]:
+def _reject_removed_router_config_envs() -> None:
+    configured = [env_key for env_key in _REMOVED_ROUTER_CONFIG_ENVS if _env(env_key)]
+    if not configured:
+        return
+    raise RuntimeError(
+        f"{', '.join(configured)} is no longer supported. Use LLM_MODEL as the single available "
+        "model list, and optionally set CHAT_LLM_MODEL / INGEST_LLM_MODEL as subsets of LLM_MODEL."
+    )
+
+
+def get_llm_router_runtime() -> LLMRouterRuntime:
     global _ROUTER_RUNTIME
     if _ROUTER_RUNTIME is not None:
         return _ROUTER_RUNTIME
-    payload = _load_router_payload()
-    if payload is None:
-        return None
-    config = LLMRouterConfig.model_validate(payload)
+    _reject_removed_router_config_envs()
+    config = _build_env_router_config()
     _ROUTER_RUNTIME = LLMRouterRuntime(config)
     logger.info(
-        "Initialized LLM router pools=%s deployments=%s",
+        "Initialized LLM model pools from LLM_MODEL pools=%s deployments=%s",
         ",".join(sorted(config.pools)),
         ",".join(deployment.name for deployment in config.deployments),
     )
@@ -808,28 +904,12 @@ def build_llm(
     **kwargs: Any,
 ) -> LlamaOpenAI:
     router = get_llm_router_runtime()
-    if router is not None and (purpose in router.config.pools or "default" in router.config.pools):
-        logger.info("Building routed LLM purpose=%s pool=%s", purpose, purpose if purpose in router.config.pools else "default")
-        return GatewayRoutedLLM(
-            router=router,
-            purpose=purpose,
-            context_window=context_window,
-            **kwargs,
-        )
-
-    model = _resolve_purpose_llm_model(purpose)
-    api_base = _resolve_purpose_llm_api_base(purpose)
-    api_key = _resolve_purpose_llm_api_key(purpose)
-    logger.info(
-        "Building legacy LLM purpose=%s model=%s api_base=%s",
-        purpose,
-        model,
-        api_base,
-    )
-    return OpenAICompatibleLLM(
-        model=model,
-        api_key=api_key,
-        api_base=api_base,
+    if purpose not in router.config.pools and "default" not in router.config.pools:
+        raise ValueError(f"no llm model pool configured for purpose={purpose!r}")
+    logger.info("Building routed LLM purpose=%s pool=%s", purpose, purpose if purpose in router.config.pools else "default")
+    return GatewayRoutedLLM(
+        router=router,
+        purpose=purpose,
         context_window=context_window,
         **kwargs,
     )
