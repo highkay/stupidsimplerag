@@ -10,12 +10,19 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import httpx
 from cachetools import TTLCache
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from tenacity import AsyncRetrying, RetryCallState, stop_after_attempt, wait_exponential
+from tenacity import (
+    AsyncRetrying,
+    RetryCallState,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from llama_index.core import QueryBundle
 from llama_index.core.schema import TextNode
@@ -41,7 +48,11 @@ from app.models import (
     TextIngestRequest,
     DocumentInfo,
 )
-from app.openai_utils import get_llm_model_summary
+from app.openai_utils import (
+    EmptyLLMResponseError,
+    LLMPoolExhaustedError,
+    get_llm_model_summary,
+)
 from app.time_utils import APP_TIMEZONE, datetime_from_epoch, now_in_app_tz
 from app.utils import get_node_metadata
 
@@ -91,6 +102,38 @@ def _log_query_retry(retry_state: RetryCallState) -> None:
         exc,
         sleep,
     )
+
+
+def _is_transient_query_error(exc: BaseException) -> bool:
+    """Retry only genuinely transient network errors.
+
+    Non-transient failures (LLM pool exhaustion, empty LLM content, JSON
+    parse errors, ...) must re-raise immediately: re-running the entire
+    expensive pipeline (retrieval + rerank + generation) cannot recover from
+    them and multiplies end-to-end latency (18-204s production spikes).
+    """
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+            httpx.PoolTimeout,
+            httpx.TimeoutException,
+            asyncio.TimeoutError,
+        ),
+    ):
+        return True
+    if isinstance(exc, (LLMPoolExhaustedError, EmptyLLMResponseError)):
+        return False
+    # Lazy check for openai's APIConnectionError to avoid a hard import coupling.
+    try:
+        from openai import APIConnectionError
+
+        if isinstance(exc, APIConnectionError):
+            return True
+    except ImportError:
+        pass
+    return False
 
 
 def _clear_query_cache(reason: str) -> None:
@@ -786,6 +829,7 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
         query_bundle = QueryBundle(req.query)
         async for attempt in AsyncRetrying(
             reraise=True,
+            retry=retry_if_exception(_is_transient_query_error),
             stop=stop_after_attempt(QUERY_MAX_RETRIES),
             wait=wait_exponential(
                 multiplier=QUERY_RETRY_BACKOFF,
@@ -804,27 +848,40 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
                 logger.warning("Postprocessor failed, skipping: %s", exc)
         response_answer = _generate_answer_from_nodes(source_nodes)
     else:
-        async for attempt in AsyncRetrying(
-            reraise=True,
-            stop=stop_after_attempt(QUERY_MAX_RETRIES),
-            wait=wait_exponential(
-                multiplier=QUERY_RETRY_BACKOFF,
-                min=QUERY_RETRY_BACKOFF,
-                max=QUERY_RETRY_BACKOFF * 8,
-            ),
-            before_sleep=_log_query_retry,
-        ):
-            with attempt:
-                response = await engine.aquery(req.query)
+        try:
+            async for attempt in AsyncRetrying(
+                reraise=True,
+                retry=retry_if_exception(_is_transient_query_error),
+                stop=stop_after_attempt(QUERY_MAX_RETRIES),
+                wait=wait_exponential(
+                    multiplier=QUERY_RETRY_BACKOFF,
+                    min=QUERY_RETRY_BACKOFF,
+                    max=QUERY_RETRY_BACKOFF * 8,
+                ),
+                before_sleep=_log_query_retry,
+            ):
+                with attempt:
+                    response = await engine.aquery(req.query)
+        except LLMPoolExhaustedError as exc:
+            logger.warning("LLM pool exhausted during chat generation: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="LLM model pool temporarily exhausted; please retry",
+            ) from exc
         source_nodes = getattr(response, "source_nodes", []) or []
         response_answer = str(response)
 
     final_k = int(os.getenv("FINAL_TOP_K", "10"))
     result_nodes = source_nodes[:final_k]
 
+    rerank_degraded = any(
+        getattr(processor, "degraded", False)
+        for processor in (getattr(engine, "_node_postprocessors", []) or [])
+    )
     result_payload: Dict = {
         "answer": response_answer,
         "sources": [_node_to_source(node).model_dump() for node in result_nodes],
+        "rerank_degraded": rerank_degraded,
     }
     CACHE[key] = result_payload
     top_filenames = [item["filename"] for item in result_payload["sources"]]
@@ -873,6 +930,12 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
             keywords_any=req.keywords_any,
             keywords_all=req.keywords_all,
         )
+    except LLMPoolExhaustedError as exc:
+        logger.warning("LLM pool exhausted during LOD search: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="LLM model pool temporarily exhausted; please retry",
+        ) from exc
     except Exception as exc:
         logger.error("LOD search failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
@@ -895,6 +958,11 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
         "answer": response_answer,
         "sources": [_node_to_source(node).model_dump() for node in result_nodes],
     }
+    # The L2 query engine (which owns the reranker and its `degraded` flag) is
+    # internal to perform_hierarchical_search and not exposed here, so the
+    # rerank fallback state is not surfaced for LOD yet. Set the field so
+    # ChatResponse stays consistent; wire it once the L2 engine is reachable.
+    result_payload["rerank_degraded"] = False
     logger.info(
         "LOD Chat response final_nodes=%d returned=%d answer_len=%d elapsed_ms=%d",
         len(source_nodes),
