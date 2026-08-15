@@ -219,6 +219,7 @@ curl -X POST http://localhost:8000/chat \
 - 这些字段服务于 `/grounding/query`，不会改变 `/chat` 与 `/chat/lod` 的请求/响应合同。
 - 当前切块不是“整篇文档固定 512 token 生切”。实现会先做 `split_document_blocks()` 语义分区，再对连续 `title/body` block 做合并，并按文档规模对正文 chunk 做自适应放大（默认 `512 -> 768 -> 1024 -> 1536 -> 3072`）；几十万字的超大正文会直接使用更大的 chunk 以降低 embedding 次数，而 `qa` / `appendix_list` / `appendix_table` 仍保持小块以保留 grounding 精度。
 - 当 embedding 后端暴露 `/tokenize`（例如自托管 `llama.cpp`）时，`process_file()` 会对大 chunk 做最终输入 token 准入检查；若拼上 `doc_summary` / `Tags` / `Document:` 前缀后仍超过预算，会在写入前递降 rechunk，避免把超长 node 直接打进 embedding 服务。
+- `analyze_document()` 的分析上下文采用 head+tail 窗口（上限 `INGEST_ANALYSIS_CHAR_LIMIT`，默认 `8000` 字符）：文档超过上限时保留头部 `LIMIT - min(2000, LIMIT//4)` 字符与尾部 `min(2000, LIMIT//4)` 字符，中间以 `...[中段内容省略]...` 占位，避免长文档只截头部导致文末名单/附录（相关标的、受益标的、股票池等 `APPENDIX_HINTS`）漏出摘要与关键词提取上下文。
 
 2. 检索后处理顺序
 - `ContentFilterPostprocessor`
@@ -269,6 +270,8 @@ curl -X POST http://localhost:8000/chat \
 - `FINAL_TOP_K`
 - `SPARSE_TOP_K`
 - `TIME_DECAY_RATE`
+- `HYBRID_FUSION_MODE`（默认 `relative_score`；`rrf` 启用 Reciprocal Rank Fusion，opt-in，rank-based 融合，忽略 alpha）
+- `RRF_K`（默认 `60`；RRF 的 rank 平滑常数，仅 `HYBRID_FUSION_MODE=rrf` 时生效）
 - `RERANK_MAX_INPUT_NODES`（默认 `50`；重排前截断候选数，防止上下文爆炸）
 - `GROUNDING_MAX_CANDIDATES`（默认 `50`；`/grounding/query` 候选数上限，超出返回 400）
 - `GROUNDING_CONCURRENCY`（默认 `4`；grounding 候选并行处理的信号量上限）
@@ -276,6 +279,7 @@ curl -X POST http://localhost:8000/chat \
 ### 并发 / 重试 / 超时（高级）
 
 - `LLM_CONTEXT_WINDOW`, `LLM_CONCURRENCY`, `LLM_MAX_RETRIES`, `LLM_RETRY_BACKOFF`
+- `INGEST_ANALYSIS_CHAR_LIMIT`（默认 `8000`；入库 LLM 分析上下文字符上限，超过时按 head+tail 窗口裁剪，保证文末名单/附录进入分析上下文）
 - `EMBEDDING_MAX_RETRIES`, `EMBEDDING_RETRY_BACKOFF`, `EMBEDDING_CONCURRENCY`, `EMBEDDING_REQUEST_BATCH_SIZE`
 - `EMBEDDING_CONTEXT_WINDOW`, `EMBEDDING_SERVER_BATCH`, `EMBEDDING_SERVER_PARALLEL`, `EMBEDDING_UBATCH`, `EMBEDDING_THREADS_BATCH`
 - `RERANK_TIMEOUT`, `RERANK_MAX_RETRIES`, `RERANK_RETRY_BACKOFF`, `RERANK_RETURN_DOCUMENTS`
