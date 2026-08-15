@@ -19,6 +19,7 @@ from app.embedding_budget import (
 from app.models import LLMAnalysis
 from app.openai_utils import build_llm
 from app.preprocess import BODY_SECTION_TYPES, LIST_SECTION_TYPES, PreprocessedBlock, split_document_blocks
+from app.time_utils import now_in_app_tz
 from app.utils import extract_date_from_filename
 
 logger = logging.getLogger(__name__)
@@ -452,12 +453,12 @@ async def process_file(
         )
     else:
         logger.debug(
-            "process_file fallback to default date for file=%s content_len=%d scope=%s",
+            "process_file fallback to today's date in app tz for file=%s content_len=%d scope=%s",
             filename,
             content_length,
             scope,
         )
-    meta_date = ingest_date or extracted_date or "1970-01-01"
+    meta_date = ingest_date or extracted_date or now_in_app_tz().strftime("%Y-%m-%d")
     try:
         meta_date_numeric = int(meta_date.replace("-", ""))
     except ValueError:
