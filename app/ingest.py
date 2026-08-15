@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import time
 from functools import lru_cache
@@ -427,7 +428,7 @@ async def analyze_document(text: str) -> LLMAnalysis:
                         "Analyzer failed after %d attempts duration=%.2fs", attempt, duration
                     )
                     break
-                delay = _llm_retry_backoff * attempt
+                delay = _llm_retry_backoff * attempt * (0.5 + random.random())
                 logger.warning(
                     "Analyzer attempt %d/%d failed in %.2fs: %s -- retrying in %.1fs",
                     attempt,

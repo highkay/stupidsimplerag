@@ -21,7 +21,7 @@ from tenacity import (
     RetryCallState,
     retry_if_exception,
     stop_after_attempt,
-    wait_exponential,
+    wait_exponential_jitter,
 )
 
 from llama_index.core import QueryBundle
@@ -555,10 +555,10 @@ async def _insert_nodes_with_retry(nodes: List[TextNode]) -> None:
         return
     async for attempt in AsyncRetrying(
         stop=stop_after_attempt(INSERT_MAX_RETRIES),
-        wait=wait_exponential(
-            multiplier=INSERT_RETRY_BACKOFF,
-            min=INSERT_RETRY_BACKOFF,
+        wait=wait_exponential_jitter(
+            initial=INSERT_RETRY_BACKOFF,
             max=INSERT_RETRY_BACKOFF * 4,
+            jitter=INSERT_RETRY_BACKOFF,
         ),
         reraise=True,
         before_sleep=_log_retry,
@@ -831,10 +831,10 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
             reraise=True,
             retry=retry_if_exception(_is_transient_query_error),
             stop=stop_after_attempt(QUERY_MAX_RETRIES),
-            wait=wait_exponential(
-                multiplier=QUERY_RETRY_BACKOFF,
-                min=QUERY_RETRY_BACKOFF,
+            wait=wait_exponential_jitter(
+                initial=QUERY_RETRY_BACKOFF,
                 max=QUERY_RETRY_BACKOFF * 8,
+                jitter=QUERY_RETRY_BACKOFF,
             ),
             before_sleep=_log_query_retry,
         ):
@@ -853,10 +853,10 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
                 reraise=True,
                 retry=retry_if_exception(_is_transient_query_error),
                 stop=stop_after_attempt(QUERY_MAX_RETRIES),
-                wait=wait_exponential(
-                    multiplier=QUERY_RETRY_BACKOFF,
-                    min=QUERY_RETRY_BACKOFF,
+                wait=wait_exponential_jitter(
+                    initial=QUERY_RETRY_BACKOFF,
                     max=QUERY_RETRY_BACKOFF * 8,
+                    jitter=QUERY_RETRY_BACKOFF,
                 ),
                 before_sleep=_log_query_retry,
             ):
