@@ -815,13 +815,21 @@ class GatewayRoutedLLM(LlamaOpenAI):
             started = time.perf_counter()
             try:
                 result = await getattr(delegate, method_name)(*args, **kwargs)
+            except BaseException as exc:
+                try:
+                    await self._router.release_failure(lease, time.perf_counter() - started, exc)
+                except Exception as release_exc:
+                    logger.exception(
+                        "Failed to release LLM router lease after request error: %s", release_exc
+                    )
+                if isinstance(exc, Exception):
+                    errors.append(exc)
+                    if not _is_retryable_exception(exc):
+                        raise
+                raise
+            else:
                 await self._router.release_success(lease, time.perf_counter() - started)
                 return result
-            except Exception as exc:
-                await self._router.release_failure(lease, time.perf_counter() - started, exc)
-                errors.append(exc)
-                if not _is_retryable_exception(exc):
-                    raise
         raise errors[-1] if errors else RuntimeError("llm router request failed")
 
     def _route_sync(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
@@ -835,13 +843,21 @@ class GatewayRoutedLLM(LlamaOpenAI):
             started = time.perf_counter()
             try:
                 result = getattr(delegate, method_name)(*args, **kwargs)
+            except BaseException as exc:
+                try:
+                    self._router.release_failure_sync(lease, time.perf_counter() - started, exc)
+                except Exception as release_exc:
+                    logger.exception(
+                        "Failed to release LLM router lease after request error: %s", release_exc
+                    )
+                if isinstance(exc, Exception):
+                    errors.append(exc)
+                    if not _is_retryable_exception(exc):
+                        raise
+                raise
+            else:
                 self._router.release_success_sync(lease, time.perf_counter() - started)
                 return result
-            except Exception as exc:
-                self._router.release_failure_sync(lease, time.perf_counter() - started, exc)
-                errors.append(exc)
-                if not _is_retryable_exception(exc):
-                    raise
         raise errors[-1] if errors else RuntimeError("llm router request failed")
 
     async def achat(self, *args, **kwargs):
