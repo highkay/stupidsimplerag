@@ -17,7 +17,7 @@ from app.embedding_budget import (
     get_embedding_input_token_budget,
 )
 from app.models import LLMAnalysis
-from app.openai_utils import build_llm
+from app.openai_utils import EmptyLLMResponseError, _response_content_is_empty, build_llm
 from app.preprocess import BODY_SECTION_TYPES, LIST_SECTION_TYPES, PreprocessedBlock, split_document_blocks
 from app.time_utils import now_in_app_tz
 from app.utils import extract_date_from_filename
@@ -38,12 +38,6 @@ _llm_retry_attempts = int(os.getenv("LLM_MAX_RETRIES", "3"))
 _llm_retry_backoff = float(os.getenv("LLM_RETRY_BACKOFF", "1.5"))
 _llm_concurrency = int(os.getenv("LLM_CONCURRENCY", "10"))
 _llm_semaphore = asyncio.Semaphore(_llm_concurrency)
-
-extractor_llm = build_llm(
-    purpose="ingest",
-    temperature=0.1,
-    context_window=_llm_context_window,
-)
 
 DEFAULT_CHUNK_PLAN = (512, 50)
 MEDIUM_CHUNK_PLAN = (768, 64)
@@ -358,6 +352,30 @@ def _extract_llm_analysis_payload(response: Any) -> tuple[dict[str, Any], str]:
     )
 
 
+def _validate_analysis_payload(response) -> LLMAnalysis:
+    """Validate a routed LLM response and parse it into an LLMAnalysis.
+
+    Runs inside the gateway router as the ingest content_validator: an empty
+    response raises EmptyLLMResponseError (retryable), so the offending
+    deployment is released as a failure, excluded from the current attempt
+    loop and tripped through the circuit breaker. Unparseable JSON lets the
+    JSONDecodeError from _extract_llm_analysis_payload propagate (also
+    retryable).
+    """
+    if _response_content_is_empty(response):
+        raise EmptyLLMResponseError("LLM analysis response has no usable content")
+    data, _source = _extract_llm_analysis_payload(response)
+    return LLMAnalysis.model_validate(data)
+
+
+extractor_llm = build_llm(
+    purpose="ingest",
+    temperature=0.1,
+    context_window=_llm_context_window,
+    content_validator=_validate_analysis_payload,
+)
+
+
 async def analyze_document(text: str) -> LLMAnalysis:
     context = text[:4000]
     prompt = f"""
@@ -390,17 +408,15 @@ async def analyze_document(text: str) -> LLMAnalysis:
                     _llm_retry_attempts,
                 )
                 response = await extractor_llm.acomplete(prompt)
-                data, source = _extract_llm_analysis_payload(response)
-                analysis = LLMAnalysis.model_validate(data)
+                analysis = response if isinstance(response, LLMAnalysis) else _validate_analysis_payload(response)
                 duration = time.perf_counter() - attempt_start
                 logger.debug(
-                    "Analyzer succeeded attempt=%d duration=%.2fs summary_len=%d table_len=%d keywords=%d source=%s",
+                    "Analyzer succeeded attempt=%d duration=%.2fs summary_len=%d table_len=%d keywords=%d",
                     attempt,
                     duration,
                     len(analysis.summary),
                     len(analysis.table_narrative),
                     len(analysis.keywords or []),
-                    source,
                 )
                 return analysis
             except Exception as exc:

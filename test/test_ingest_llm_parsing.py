@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
-from app.ingest import _extract_llm_analysis_payload
+import pytest
+
+from app.ingest import _extract_llm_analysis_payload, _validate_analysis_payload
+from app.models import LLMAnalysis
+from app.openai_utils import EmptyLLMResponseError
 
 
 def test_extract_llm_analysis_payload_prefers_response_text_json():
@@ -71,3 +75,18 @@ def test_extract_llm_analysis_payload_falls_back_to_reasoning_json():
     assert payload["summary"] == "reasoned"
     assert payload["keywords"] == ["r"]
     assert source == "raw.message.reasoning_content:substring"
+
+
+def test_validate_analysis_payload_empty():
+    with pytest.raises(EmptyLLMResponseError):
+        _validate_analysis_payload(SimpleNamespace(text=""))
+
+
+def test_validate_analysis_payload_valid():
+    analysis = _validate_analysis_payload(
+        SimpleNamespace(text='{"summary":"ok","table_narrative":"","keywords":["a"]}')
+    )
+
+    assert isinstance(analysis, LLMAnalysis)
+    assert analysis.summary == "ok"
+    assert analysis.keywords == ["a"]
