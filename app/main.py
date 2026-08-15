@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import hashlib
+import json
 import logging
 import os
 import re
@@ -98,19 +99,23 @@ def _clear_query_cache(reason: str) -> None:
 
 
 def _cache_key(body: ChatRequest) -> str:
-    parts = [
-        body.query,
-        body.start_date or "",
-        body.end_date or "",
-        body.filename or "",
-        body.filename_contains or "",
-        ",".join(body.keywords_any or []),
-        ",".join(body.keywords_all or []),
-        str(body.skip_rerank),
-        str(body.skip_generation),
-        body.scope or "",
-    ]
-    raw = "|".join(parts)
+    raw = json.dumps(
+        {
+            "query": body.query,
+            "start_date": body.start_date or "",
+            "end_date": body.end_date or "",
+            "filename": body.filename or "",
+            "filename_contains": body.filename_contains or "",
+            "keywords_any": sorted(body.keywords_any or []),
+            "keywords_all": sorted(body.keywords_all or []),
+            "skip_rerank": bool(body.skip_rerank),
+            "skip_generation": bool(body.skip_generation),
+            "scope": body.scope or "",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -402,12 +407,20 @@ async def _process_and_insert_content(
                 scope,
                 doc_hash,
             )
-            await delete_nodes_by_filename(
-                filename,
-                scope=scope,
-                exclude_doc_hash=doc_hash,
-            )
             _clear_query_cache(f"force_update replace filename={filename} scope={scope}")
+            try:
+                await delete_nodes_by_filename(
+                    filename,
+                    scope=scope,
+                    exclude_doc_hash=doc_hash,
+                )
+            except Exception:
+                logger.exception(
+                    "force_update prune failed for filename=%s scope=%s",
+                    filename,
+                    scope,
+                )
+                raise
     else:
         logger.warning(
             "Skipping insert for file=%s because no nodes were produced",
@@ -479,11 +492,13 @@ async def _process_and_insert_content_deduped(
                 scope=scope,
                 doc_hash=doc_hash,
             )
-        except Exception as exc:
-            future.set_exception(exc)
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
             raise
         else:
-            future.set_result(result)
+            if not future.done():
+                future.set_result(result)
             return result
         finally:
             current = _INGEST_REQUEST_FUTURES.get(request_key)
@@ -905,7 +920,14 @@ async def list_documents_api(
 async def delete_document_api(filename: str, scope: Optional[str] = Query(None)):
     """API to delete a document by filename."""
     scope = _normalize_scope(scope)
-    success = await delete_nodes_by_filename(filename, scope=scope)
+    try:
+        success = await delete_nodes_by_filename(filename, scope=scope)
+    except Exception as exc:
+        logger.exception("Delete document failed filename=%s scope=%s", filename, scope)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to delete document due to storage error: {exc}",
+        ) from exc
     if not success:
         target = f"{filename} (scope={scope})" if scope else f"{filename} (unscoped)"
         raise HTTPException(status_code=404, detail=f"Document not found: {target}")
@@ -947,7 +969,17 @@ async def delete_document_ui(
     scope = _normalize_scope(scope)
     normalized_search = (search or "").strip() or None
     normalized_limit = _clamp_document_limit(limit)
-    success = await delete_nodes_by_filename(filename, scope=scope)
+    try:
+        success = await delete_nodes_by_filename(filename, scope=scope)
+    except Exception as exc:
+        logger.exception("Delete document failed filename=%s scope=%s", filename, scope)
+        error_html = (
+            '<div class="alert alert-error shadow-lg"><div>'
+            '<span class="text-lg font-semibold">删除失败</span>'
+            f'<p class="text-sm">{exc}</p>'
+            "</div></div>"
+        )
+        return HTMLResponse(error_html)
     if not success:
         target = f"{filename} (scope={scope})" if scope else f"{filename} (unscoped)"
         raise HTTPException(status_code=404, detail=f"Document not found: {target}")
