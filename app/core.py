@@ -539,6 +539,7 @@ class APIReranker(BaseNodePostprocessor):
     _http_aclient: Any = PrivateAttr()
     _base_url: Optional[str] = PrivateAttr()
     _use_rerank_endpoint: bool = PrivateAttr()
+    _max_input_nodes: int = PrivateAttr()
 
     def __init__(
         self,
@@ -546,6 +547,7 @@ class APIReranker(BaseNodePostprocessor):
         *,
         timeout: Optional[float] = None,
         return_documents: Optional[bool] = None,
+        max_input_nodes: Optional[int] = None,
     ):
         model_name = os.getenv("RERANK_MODEL")
         api_key = os.getenv("RERANK_API_KEY") or os.getenv("OPENAI_API_KEY")
@@ -570,6 +572,13 @@ class APIReranker(BaseNodePostprocessor):
             api_url=resolved_url,
             return_documents=resolved_return_docs,
             timeout=resolved_timeout,
+        )
+
+        env_max = os.getenv("RERANK_MAX_INPUT_NODES", "50").strip()
+        self._max_input_nodes = (
+            max_input_nodes
+            if max_input_nodes is not None
+            else max(1, int(env_max) if env_max.isdigit() else 50)
         )
 
         self._api_key = api_key
@@ -731,6 +740,7 @@ class APIReranker(BaseNodePostprocessor):
     ) -> List[NodeWithScore]:
         if not nodes or not query_bundle:
             return nodes[: self.top_n]
+        nodes = nodes[: self._max_input_nodes]
         return self._call_rerank_api(nodes, query_bundle)
 
     async def _apostprocess_nodes(
@@ -738,6 +748,7 @@ class APIReranker(BaseNodePostprocessor):
     ) -> List[NodeWithScore]:
         if not nodes or not query_bundle:
             return nodes[: self.top_n]
+        nodes = nodes[: self._max_input_nodes]
         return await self._acall_rerank_api(nodes, query_bundle)
 
     async def _acall_rerank_api(
@@ -865,7 +876,7 @@ class APIReranker(BaseNodePostprocessor):
             return []
 
         # strip code fences if present
-        fenced = re.findall(r"```(?:json)?\\s*(.*?)\\s*```", content, flags=re.S)
+        fenced = re.findall(r"```(?:json)?\s*(.*?)\s*```", content, flags=re.S)
         if fenced:
             content = fenced[0]
 
@@ -1315,10 +1326,10 @@ def get_query_engine(
         ContentFilterPostprocessor(),
         KeywordFilterPostprocessor(any_set, all_set),
     ]
-    if not skip_rerank:
-        postprocessors.append(APIReranker(top_n=rerank_top_n))
     decay = time_decay_rate if time_decay_rate is not None else float(os.getenv("TIME_DECAY_RATE", "0.005"))
     postprocessors.append(TimeDecayPostprocessor(decay_rate=decay))
+    if not skip_rerank:
+        postprocessors.append(APIReranker(top_n=rerank_top_n))
 
     return index.as_query_engine(
         similarity_top_k=top_k,
@@ -1574,7 +1585,9 @@ class KeywordFilterPostprocessor(BaseNodePostprocessor):
 
 
 class TimeDecayPostprocessor(BaseNodePostprocessor):
-    """Apply linear time decay to node scores."""
+    """Hyperbolic time decay: score *= 1/(1 + rate * delta_days), where
+    delta_days is the age of the node's date relative to today (app
+    timezone); nodes with future dates (delta <= 0) are not decayed."""
 
     _decay_rate: float = PrivateAttr()
 
@@ -1612,15 +1625,38 @@ async def adoc_exists(doc_hash: str, scope: Optional[str] = None) -> bool:
     client = _get_async_client()
     try:
         flt = _build_scoped_filter(doc_hash=doc_hash, scope=scope)
-        # Using scroll with limit=1 to check existence
-        result = await client.scroll(
-            collection_name=collection,
-            scroll_filter=flt,
-            with_payload=False,
-            limit=1,
-        )
-        points = result[0] if isinstance(result, (list, tuple)) else result
-        return bool(points)
+        chunk_indices: set[int] = set()
+        offset = None
+        while True:
+            points, next_offset = await client.scroll(
+                collection_name=collection,
+                scroll_filter=flt,
+                with_payload=["chunk_index"],
+                with_vectors=False,
+                limit=256,
+                offset=offset,
+            )
+            for point in points:
+                chunk_index = (point.payload or {}).get("chunk_index")
+                if isinstance(chunk_index, int):
+                    chunk_indices.add(chunk_index)
+            if not points:
+                break
+            if next_offset is None:
+                break
+            offset = next_offset
+        if not chunk_indices:
+            return False
+        if len(chunk_indices) != max(chunk_indices) + 1 or min(chunk_indices) != 0:
+            logger.warning(
+                "doc_hash=%s scope=%s exists but incomplete (%d of %d chunks); re-ingesting to heal",
+                doc_hash,
+                scope,
+                len(chunk_indices),
+                max(chunk_indices) + 1,
+            )
+            return False
+        return True
     except Exception as exc:
         logger.warning("adoc_exists check failed: %s", exc)
         return False
@@ -1671,7 +1707,7 @@ async def delete_nodes_by_filename(
             scope,
             exc,
         )
-        return False
+        raise
 
 
 async def _count_document_chunks(
@@ -2155,15 +2191,16 @@ async def _rank_grounding_blocks(
         return ranked
 
     score_map = {node.node.get_content(): float(node.score or 0.0) for node in reranked_nodes}
-    for item in ranked:
-        item["final_score"] = score_map.get(item["block"].text, float(item["base_score"]))
-    ranked.sort(
-        key=lambda item: (
-            item.get("final_score", float(item["base_score"])),
-            item["base_score"],
-        ),
-        reverse=True,
-    )
+    reranked_texts = {node.node.get_content() for node in reranked_nodes}
+    reranked_subset = [item for item in ranked if item["block"].text in reranked_texts]
+    unreranked = [item for item in ranked if item["block"].text not in reranked_texts]
+    for item in reranked_subset:
+        item["final_score"] = score_map[item["block"].text]
+    for item in unreranked:
+        item["final_score"] = float(item["base_score"])
+    position = {node.node.get_content(): idx for idx, node in enumerate(reranked_nodes)}
+    reranked_subset.sort(key=lambda item: position[item["block"].text])
+    ranked = reranked_subset + unreranked
     return ranked
 
 
