@@ -86,10 +86,12 @@
 - `multipart/form-data`：`file` + 可选 `force_update`、`scope`。
 - 支持 `.md` / `.txt`。
 - 可选 header：`X-File-Mtime`（Unix 秒/毫秒 或 ISO）。
+- 若无可解析 `X-File-Mtime` 且文件名无日期，默认使用应用时区当天日期（`APP_TIMEZONE`，回退 `TZ`，默认 `Asia/Shanghai`），与 `/ingest/text` 一致。
 
 2. `POST /ingest/batch`
 - `files` 多文件上传。
 - 受 `BATCH_MAX_FILES` 与 `BATCH_INGEST_CONCURRENCY` 约束。
+- 日期默认规则与 `/ingest` 相同（当天日期）。
 
 3. `POST /ingest/text`
 - JSON：`content`、可选 `filename`、`force_update`、`scope`。
@@ -147,8 +149,8 @@
 2. Postprocessor 链（按顺序）
 - `ContentFilterPostprocessor`
 - `KeywordFilterPostprocessor`
-- `APIReranker`（可跳过）
 - `TimeDecayPostprocessor`
+- `APIReranker`（可跳过）
 
 ## 6. Metadata 约束（切片入库）
 
@@ -189,7 +191,7 @@
 补充：`LLM_ROUTER_CONFIG` / `LLM_ROUTER_CONFIG_FILE` 已移除；代码只会读取它们用于 fail-fast，不能再作为配置入口。
 
 2. 检索策略
-- `TOP_K_RETRIEVAL`, `TOP_N_RERANK`, `FINAL_TOP_K`, `SPARSE_TOP_K`, `TIME_DECAY_RATE`
+- `TOP_K_RETRIEVAL`, `TOP_N_RERANK`, `FINAL_TOP_K`, `SPARSE_TOP_K`, `TIME_DECAY_RATE`, `RERANK_MAX_INPUT_NODES`
 
 3. 并发/重试/批处理
 - `LLM_CONTEXT_WINDOW`, `LLM_CONCURRENCY`, `LLM_MAX_RETRIES`, `LLM_RETRY_BACKOFF`

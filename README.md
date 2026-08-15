@@ -106,6 +106,7 @@ uvicorn app.main:app --reload
 - `force_update`（可选）：`true` 时先成功写入新版本，再按 `(filename, scope)` 删除旧 `doc_hash` 切片，避免分析或写入失败导致旧文档丢失
 - `scope`（可选）：逻辑命名空间，作为文档身份的一部分写入 metadata
 - 可选请求头 `X-File-Mtime`：支持 Unix 时间戳（秒/毫秒）或 ISO 时间，按 `APP_TIMEZONE`（或 `TZ`）归一为日期
+- 若无可解析 `X-File-Mtime` 且文件名无日期，默认使用应用时区当天日期（与 `/ingest/text` 一致）
 - 同一 `(filename, scope, doc_hash, ingest_date, force_update)` 的并发重复请求会做 in-flight 合并；若同一 `(filename, scope)` 的不同版本同时到达，则会串行执行，避免 `force_update` 重试把同一文档反复 delete + partial reinsert
 
 `/ingest/text` 请求体：
@@ -222,8 +223,8 @@ curl -X POST http://localhost:8000/chat \
 2. 检索后处理顺序
 - `ContentFilterPostprocessor`
 - `KeywordFilterPostprocessor`
-- `APIReranker`（可跳过）
 - `TimeDecayPostprocessor`
+- `APIReranker`（可跳过）
 
 3. Rerank 协议兼容
 - `RERANK_API_URL` 包含 `/rerank`：按 rerank endpoint 协议调用。
@@ -237,7 +238,7 @@ curl -X POST http://localhost:8000/chat \
 
 5. 时区基线
 - 应用统一使用 `APP_TIMEZONE`（回退 `TZ`，默认 `Asia/Shanghai`）。
-- 时间戳解析、`/ingest/text` 默认日期、时间衰减均按同一时区计算。
+- 时间戳解析、所有入库接口（`/ingest`、`/ingest/batch`、`/ingest/text`）的默认日期、时间衰减均按同一时区计算。
 - 依赖 `tzdata` 保证无系统 IANA 时区数据库环境下的行为一致性。
 
 ## 配置说明（.env）
@@ -266,6 +267,7 @@ curl -X POST http://localhost:8000/chat \
 - `FINAL_TOP_K`
 - `SPARSE_TOP_K`
 - `TIME_DECAY_RATE`
+- `RERANK_MAX_INPUT_NODES`（默认 `50`；重排前截断候选数，防止上下文爆炸）
 
 ### 并发 / 重试 / 超时（高级）
 
