@@ -21,6 +21,7 @@ from llama_index.core.vector_stores import (
     MetadataFilter,
     MetadataFilters,
 )
+from llama_index.core.vector_stores.types import VectorStoreQueryResult
 from llama_index.embeddings.openai import OpenAIEmbedding
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_index.vector_stores.qdrant.base import (
@@ -155,6 +156,92 @@ _default_fastembed_cache_dir = os.path.join(
 fastembed_cache_dir = os.getenv("FASTEMBED_CACHE_PATH") or (
     _default_fastembed_cache_dir if os.path.isdir(_default_fastembed_cache_dir) else None
 )
+
+# Hybrid fusion strategy for dense+sparse retrieval.
+# - "relative_score": default; min-max normalized weighted sum (alpha=0.5).
+# - "rrf": opt-in Reciprocal Rank Fusion; rank-based, no alpha weighting.
+HYBRID_FUSION_MODE = os.getenv("HYBRID_FUSION_MODE", "relative_score").strip().lower()
+RRF_K = max(1, int(os.getenv("RRF_K", "60")))
+
+
+def rrf_fusion(
+    dense_result: VectorStoreQueryResult,
+    sparse_result: VectorStoreQueryResult,
+    *,
+    # NOTE: accepted for call-site compatibility with relative_score_fusion;
+    # RRF is rank-based and intentionally ignores alpha.
+    alpha: float = 0.5,
+    top_k: int = 2,
+    **kwargs: Any,
+) -> VectorStoreQueryResult:
+    """Fuse dense and sparse results using Reciprocal Rank Fusion (RRF)."""
+    # check if dense or sparse results is empty (mirrors relative_score_fusion)
+    if (dense_result.nodes is None or len(dense_result.nodes) == 0) and (
+        sparse_result.nodes is None or len(sparse_result.nodes) == 0
+    ):
+        return VectorStoreQueryResult(nodes=None, similarities=None, ids=None)
+    elif sparse_result.nodes is None or len(sparse_result.nodes) == 0:
+        return dense_result
+    elif dense_result.nodes is None or len(dense_result.nodes) == 0:
+        return sparse_result
+
+    assert dense_result.nodes is not None
+    assert dense_result.similarities is not None
+    assert sparse_result.nodes is not None
+    assert sparse_result.similarities is not None
+
+    # build rank lists sorted by similarity desc (1-based rank)
+    dense_ranked = sorted(
+        zip(dense_result.nodes, dense_result.similarities),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    sparse_ranked = sorted(
+        zip(sparse_result.nodes, sparse_result.similarities),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+    # union node map: dense nodes first, sparse fills missing
+    nodes_by_id: dict[str, Any] = {node.node_id: node for node in dense_result.nodes}
+    for node in sparse_result.nodes:
+        if node.node_id not in nodes_by_id:
+            nodes_by_id[node.node_id] = node
+
+    # RRF score per node = sum over lists of 1 / (RRF_K + rank);
+    # a node missing from a list contributes nothing.
+    fused_scores: dict[str, float] = {}
+    for rank, (node, _) in enumerate(dense_ranked, start=1):
+        fused_scores[node.node_id] = fused_scores.get(node.node_id, 0.0) + 1.0 / (
+            RRF_K + rank
+        )
+    for rank, (node, _) in enumerate(sparse_ranked, start=1):
+        fused_scores[node.node_id] = fused_scores.get(node.node_id, 0.0) + 1.0 / (
+            RRF_K + rank
+        )
+
+    fused = sorted(
+        ((score, nodes_by_id[node_id]) for node_id, score in fused_scores.items()),
+        key=lambda item: item[0],
+        reverse=True,
+    )[:top_k]
+
+    return VectorStoreQueryResult(
+        nodes=[node for _, node in fused],
+        similarities=[score for score, _ in fused],
+        ids=[node.node_id for _, node in fused],
+    )
+
+
+def _resolve_hybrid_fusion_fn() -> Optional[Callable[..., VectorStoreQueryResult]]:
+    """Return the hybrid fusion function selected by HYBRID_FUSION_MODE.
+
+    Returns ``rrf_fusion`` for the opt-in "rrf" mode; ``None`` otherwise, in
+    which case the qdrant adapter keeps its default min-max relative_score
+    fusion.
+    """
+    mode = os.getenv("HYBRID_FUSION_MODE", HYBRID_FUSION_MODE).strip().lower()
+    return rrf_fusion if mode == "rrf" else None
 
 
 def _normalize_embedding_prefix(value: Optional[str]) -> str:
@@ -1132,6 +1219,7 @@ def _build_qdrant_store() -> QdrantVectorStore:
             dense_vector_name="text-dense",
             sparse_vector_name=DEFAULT_SPARSE_VECTOR_NAME,
             fastembed_sparse_model=fastembed_model_name,
+            hybrid_fusion_fn=_resolve_hybrid_fusion_fn(),
         )
 
     if qdrant_url:
