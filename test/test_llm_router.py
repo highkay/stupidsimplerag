@@ -1,6 +1,32 @@
+from types import SimpleNamespace
+
 import pytest
 
 from app import openai_utils
+
+
+class _FakeDelegate:
+    def __init__(self, result):
+        self._result = result
+        self.complete_calls = 0
+
+    def complete(self, *args, **kwargs):
+        self.complete_calls += 1
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+def _build_routed_llm(monkeypatch, deployments, purpose="chat", content_validator=None):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    config = openai_utils.LLMRouterConfig.model_validate({"deployments": deployments})
+    runtime = openai_utils.LLMRouterRuntime(config)
+    llm = openai_utils.GatewayRoutedLLM(
+        router=runtime,
+        purpose=purpose,
+        content_validator=content_validator,
+    )
+    return llm, runtime
 
 
 def _reset_env_router(monkeypatch):
@@ -305,3 +331,89 @@ def test_router_runtime_adaptive_ingest_limit_shrinks_after_retryable_failure():
     runtime.release_failure_sync(second, 0.1, RuntimeError("429 Too Many Requests"))
 
     assert runtime._pool_states["ingest"].adaptive_limit == 1
+
+
+def test_empty_response_content_detection():
+    empty_cases = [
+        SimpleNamespace(text=""),
+        SimpleNamespace(text="   "),
+        SimpleNamespace(message=SimpleNamespace(content=None)),
+        SimpleNamespace(message=SimpleNamespace(content="  ")),
+        {"text": ""},
+        {"choices": [{"message": {"content": ""}}]},
+    ]
+    for result in empty_cases:
+        assert openai_utils._response_content_is_empty(result) is True, repr(result)
+
+    non_empty_cases = [
+        SimpleNamespace(text="ok"),
+        SimpleNamespace(message=SimpleNamespace(content="ok")),
+        {"text": "ok"},
+        {"choices": [{"message": {"content": "ok"}}]},
+        (item for item in []),
+        SimpleNamespace(foo="bar"),
+        object(),
+    ]
+    for result in non_empty_cases:
+        assert openai_utils._response_content_is_empty(result) is False, repr(result)
+
+
+def test_empty_content_error_is_retryable():
+    assert openai_utils._is_retryable_exception(openai_utils.EmptyLLMResponseError("x")) is True
+
+
+def test_route_sync_fails_over_on_empty_content(monkeypatch):
+    deployments = [
+        {
+            "name": "chat-primary",
+            "model": "grok-4.20-fast",
+            "weight": 1,
+            "max_inflight": 1,
+            "purposes": ["chat"],
+        },
+        {
+            "name": "chat-secondary",
+            "model": "qwen-3-235b-a22b-instruct-2507",
+            "weight": 1,
+            "max_inflight": 1,
+            "purposes": ["chat"],
+        },
+    ]
+    llm, runtime = _build_routed_llm(monkeypatch, deployments)
+    for name in llm._delegates_by_name:
+        llm._delegates_by_name[name] = _FakeDelegate(SimpleNamespace(text=""))
+
+    with pytest.raises(openai_utils.EmptyLLMResponseError):
+        llm.complete("prompt")
+
+    assert all(delegate.complete_calls == 1 for delegate in llm._delegates_by_name.values())
+    states = runtime._deployment_states
+    for name in llm._delegates_by_name:
+        assert states[name].total_failures == 1
+        assert states[name].retryable_failures == 1
+        assert states[name].total_successes == 0
+
+
+def test_route_sync_uses_validator_result(monkeypatch):
+    deployments = [
+        {
+            "name": "chat-primary",
+            "model": "grok-4.20-fast",
+            "weight": 1,
+            "max_inflight": 1,
+            "purposes": ["chat"],
+        }
+    ]
+    llm, runtime = _build_routed_llm(
+        monkeypatch,
+        deployments,
+        content_validator=lambda result: "TRANSFORMED",
+    )
+    name = next(iter(llm._delegates_by_name))
+    llm._delegates_by_name[name] = _FakeDelegate(SimpleNamespace(text="ok"))
+
+    assert llm.complete("prompt") == "TRANSFORMED"
+
+    state = runtime._deployment_states[name]
+    assert state.total_successes == 1
+    assert state.total_failures == 0

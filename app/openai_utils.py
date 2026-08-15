@@ -1,10 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, InternalServerError, RateLimitError
@@ -333,7 +334,60 @@ class _RouterLease:
     acquired_at: float
 
 
+class EmptyLLMResponseError(RuntimeError):
+    """Raised when an LLM deployment returns HTTP 200 with no usable content."""
+
+
+class LLMPoolExhaustedError(RuntimeError):
+    """Raised when an LLM router pool has no healthy deployment with free capacity."""
+
+
+def _response_content_is_empty(result: Any) -> bool:
+    """Return True when an LLM response carries no usable content.
+
+    Covers completion-shaped objects (``.text``), chat-shaped objects
+    (``.message.content``) and raw dict payloads. Streams/generators and
+    unknown shapes are treated as non-empty so routing never misclassifies
+    them.
+    """
+    if result is None:
+        return True
+    if isinstance(result, str):
+        return not result.strip()
+    if hasattr(result, "text"):
+        text = getattr(result, "text", None)
+        return text is None or not str(text).strip()
+    message = getattr(result, "message", None)
+    if message is not None:
+        content = getattr(message, "content", None)
+        if content is None:
+            return True
+        return not str(content).strip()
+    if isinstance(result, dict):
+        if "text" in result:
+            text = result.get("text")
+            return text is None or not str(text).strip()
+        choices = result.get("choices")
+        if isinstance(choices, list):
+            if not choices:
+                return True
+            first_choice = choices[0]
+            message = first_choice.get("message") if isinstance(first_choice, dict) else None
+            if message is not None:
+                content = message.get("content")
+                if content is None:
+                    return True
+                return not str(content).strip()
+    if hasattr(result, "__aiter__") or hasattr(result, "__iter__"):
+        return False
+    return False
+
+
 def _is_retryable_exception(exc: Exception) -> bool:
+    if isinstance(exc, EmptyLLMResponseError):
+        return True
+    if isinstance(exc, json.JSONDecodeError):
+        return True
     if isinstance(exc, (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError)):
         return True
     if isinstance(exc, APIStatusError):
@@ -392,7 +446,7 @@ class LLMRouterRuntime:
                 if lease is not None:
                     return lease
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"llm router pool {pool_name!r} has no healthy capacity")
+                raise LLMPoolExhaustedError(f"llm router pool {pool_name!r} has no healthy capacity")
             time.sleep(0.05)
 
     async def acquire(self, purpose: str, exclude: Optional[set[str]] = None) -> _RouterLease:
@@ -409,7 +463,7 @@ class LLMRouterRuntime:
                 if lease is not None:
                     return lease
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"llm router pool {pool_name!r} has no healthy capacity")
+                raise LLMPoolExhaustedError(f"llm router pool {pool_name!r} has no healthy capacity")
             await asyncio.sleep(0.05)
 
     async def release_success(self, lease: _RouterLease, latency_s: float) -> None:
@@ -746,6 +800,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
     _pool_name: str = PrivateAttr()
     _retry_budget: int = PrivateAttr(default=1)
     _context_window_override: int = PrivateAttr(default=8192)
+    _content_validator: Optional[Callable] = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -753,6 +808,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
         router: LLMRouterRuntime,
         purpose: str,
         context_window: Optional[int] = None,
+        content_validator: Optional[Callable] = None,
         **kwargs: Any,
     ) -> None:
         pool_name = purpose if purpose in router.config.pools else "default"
@@ -776,6 +832,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
         self._context_window_override = (
             context_window or int(os.getenv("LLM_CONTEXT_WINDOW", "8192"))
         )
+        self._content_validator = content_validator
 
         for deployment_name in pool.deployments:
             deployment = router.deployments[deployment_name]
@@ -828,6 +885,30 @@ class GatewayRoutedLLM(LlamaOpenAI):
                         raise
                 raise
             else:
+                content_error: Optional[BaseException] = None
+                try:
+                    if self._content_validator is not None:
+                        result = self._content_validator(result)
+                except BaseException as exc:
+                    content_error = exc
+                if content_error is None and self._content_validator is None and _response_content_is_empty(result):
+                    content_error = EmptyLLMResponseError(
+                        f"LLM deployment {lease.deployment_name!r} returned empty content"
+                    )
+                if content_error is not None:
+                    try:
+                        await self._router.release_failure(
+                            lease, time.perf_counter() - started, content_error
+                        )
+                    except Exception as release_exc:
+                        logger.exception(
+                            "Failed to release LLM router lease after content validation error: %s",
+                            release_exc,
+                        )
+                    if not isinstance(content_error, Exception):
+                        raise content_error
+                    errors.append(content_error)
+                    continue
                 await self._router.release_success(lease, time.perf_counter() - started)
                 return result
         raise errors[-1] if errors else RuntimeError("llm router request failed")
@@ -856,6 +937,30 @@ class GatewayRoutedLLM(LlamaOpenAI):
                         raise
                 raise
             else:
+                content_error: Optional[BaseException] = None
+                try:
+                    if self._content_validator is not None:
+                        result = self._content_validator(result)
+                except BaseException as exc:
+                    content_error = exc
+                if content_error is None and self._content_validator is None and _response_content_is_empty(result):
+                    content_error = EmptyLLMResponseError(
+                        f"LLM deployment {lease.deployment_name!r} returned empty content"
+                    )
+                if content_error is not None:
+                    try:
+                        self._router.release_failure_sync(
+                            lease, time.perf_counter() - started, content_error
+                        )
+                    except Exception as release_exc:
+                        logger.exception(
+                            "Failed to release LLM router lease after content validation error: %s",
+                            release_exc,
+                        )
+                    if not isinstance(content_error, Exception):
+                        raise content_error
+                    errors.append(content_error)
+                    continue
                 self._router.release_success_sync(lease, time.perf_counter() - started)
                 return result
         raise errors[-1] if errors else RuntimeError("llm router request failed")
