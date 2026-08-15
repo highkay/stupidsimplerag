@@ -2,7 +2,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.ingest import _extract_llm_analysis_payload, _validate_analysis_payload
+import app.ingest as ingest
+from app.ingest import (
+    _build_analysis_context,
+    _extract_llm_analysis_payload,
+    _validate_analysis_payload,
+)
 from app.models import LLMAnalysis
 from app.openai_utils import EmptyLLMResponseError
 
@@ -90,3 +95,30 @@ def test_validate_analysis_payload_valid():
     assert isinstance(analysis, LLMAnalysis)
     assert analysis.summary == "ok"
     assert analysis.keywords == ["a"]
+
+
+def test_analysis_context_short_text_unchanged():
+    assert _build_analysis_context("short doc") == "short doc"
+
+
+def test_analysis_context_includes_head_and_tail(monkeypatch):
+    monkeypatch.setattr(ingest, "INGEST_ANALYSIS_CHAR_LIMIT", 1000)
+    text = "头" * 400 + "中" * 1000 + "尾" * 400
+    assert len(text) > ingest.INGEST_ANALYSIS_CHAR_LIMIT
+
+    context = _build_analysis_context(text)
+
+    assert context.startswith("头" * 100)
+    assert "尾" * 200 in context
+    assert "...[中段内容省略]..." in context
+
+
+def test_analysis_context_tail_captures_appendix_keywords(monkeypatch):
+    monkeypatch.setattr(ingest, "INGEST_ANALYSIS_CHAR_LIMIT", 3000)
+    marker = "受益标的：600519 贵州茅台"
+    text = "x" * 2900 + "。" * 240 + marker
+    assert len(text) > ingest.INGEST_ANALYSIS_CHAR_LIMIT
+
+    context = _build_analysis_context(text)
+
+    assert marker in context

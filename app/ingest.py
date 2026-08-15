@@ -40,6 +40,29 @@ _llm_retry_backoff = float(os.getenv("LLM_RETRY_BACKOFF", "1.5"))
 _llm_concurrency = int(os.getenv("LLM_CONCURRENCY", "10"))
 _llm_semaphore = asyncio.Semaphore(_llm_concurrency)
 
+INGEST_ANALYSIS_CHAR_LIMIT = max(
+    1000, int(os.getenv("INGEST_ANALYSIS_CHAR_LIMIT", "8000"))
+)
+
+
+def _build_analysis_context(text: str) -> str:
+    """Build the LLM analysis context with head+tail windowing.
+
+    Long documents would otherwise be truncated to the head only, which
+    systematically drops the appendix/list zones at the tail (受益标的/股票池
+    etc., described by APPENDIX_HINTS in app.preprocess) — the very entities
+    the grounding system exists to extract. Keeping the tail inside the
+    context lets the analyzer see those tail candidates.
+    """
+    text = (text or "").strip()
+    if len(text) <= INGEST_ANALYSIS_CHAR_LIMIT:
+        return text
+    tail_chars = min(2000, INGEST_ANALYSIS_CHAR_LIMIT // 4)
+    head = text[: INGEST_ANALYSIS_CHAR_LIMIT - tail_chars]
+    tail_text = text[-tail_chars:]
+    return f"{head}\n\n...[中段内容省略]...\n\n{tail_text}"
+
+
 DEFAULT_CHUNK_PLAN = (512, 50)
 MEDIUM_CHUNK_PLAN = (768, 64)
 LARGE_CHUNK_PLAN = (1024, 80)
@@ -378,7 +401,7 @@ extractor_llm = build_llm(
 
 
 async def analyze_document(text: str) -> LLMAnalysis:
-    context = text[:4000]
+    context = _build_analysis_context(text)
     prompt = f"""
 你是一名资深金融分析师，负责将原始 Markdown 片段转化为检索用的富语义数据。请严格按照下列 JSON 结构输出（禁止额外文本或 Markdown 代码块）：
 {{
