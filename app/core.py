@@ -540,6 +540,7 @@ class APIReranker(BaseNodePostprocessor):
     _base_url: Optional[str] = PrivateAttr()
     _use_rerank_endpoint: bool = PrivateAttr()
     _max_input_nodes: int = PrivateAttr()
+    _degraded: bool = PrivateAttr(default=False)
 
     def __init__(
         self,
@@ -612,6 +613,16 @@ class APIReranker(BaseNodePostprocessor):
                 model_name,
                 self.timeout,
             )
+
+    @property
+    def degraded(self) -> bool:
+        """True once a rerank call silently fell back to retrieval order.
+
+        Set when the rerank gateway fails (e.g. HTTP 429) or returns no
+        usable results. Callers (e.g. /chat responses) can expose this to
+        clients instead of silently serving retrieval-order results.
+        """
+        return self._degraded
 
     @staticmethod
     def _looks_like_rerank_endpoint(raw_url: Optional[str]) -> bool:
@@ -686,10 +697,13 @@ class APIReranker(BaseNodePostprocessor):
             data = self._perform_rerank_request(payload, headers)
             results = self._extract_rerank_items(data)
         except Exception as exc:
+            self._degraded = True
             logger.warning(
-                "Rerank request failed after retries (endpoint=%s): %s",
+                "Rerank request failed after retries (endpoint=%s): %s - "
+                "rerank degraded (status=%s); falling back to retrieval order",
                 self.api_url,
                 exc,
+                self._status_code_of(exc),
             )
             return nodes[: self.top_n]
         return self._apply_results(nodes, results)
@@ -705,7 +719,13 @@ class APIReranker(BaseNodePostprocessor):
                 temperature=0.0,
             )
         except Exception as exc:
-            logger.warning("Rerank request failed: %s", exc)
+            self._degraded = True
+            logger.warning(
+                "Rerank request failed: %s - rerank degraded (status=%s); "
+                "falling back to retrieval order",
+                exc,
+                self._status_code_of(exc),
+            )
             return nodes[: self.top_n]
 
         results = self._parse_rerank_response(response, len(nodes))
@@ -715,6 +735,11 @@ class APIReranker(BaseNodePostprocessor):
         self, nodes: List[NodeWithScore], results: List[dict]
     ) -> List[NodeWithScore]:
         if not results:
+            self._degraded = True
+            logger.warning(
+                "rerank degraded: rerank returned no results; "
+                "falling back to retrieval order"
+            )
             return nodes[: self.top_n]
         ranked: List[NodeWithScore] = []
         for item in results:
@@ -731,9 +756,25 @@ class APIReranker(BaseNodePostprocessor):
                 node.score = float(score)
             ranked.append(node)
         if not ranked:
+            self._degraded = True
+            logger.warning(
+                "rerank degraded: rerank returned no valid results; "
+                "falling back to retrieval order"
+            )
             return nodes[: self.top_n]
         ranked.sort(key=lambda x: (x.score or 0.0), reverse=True)
         return ranked[: self.top_n]
+
+    @staticmethod
+    def _status_code_of(exc: Exception) -> Optional[int]:
+        """Extract the HTTP status code from an exception, if available."""
+        response = getattr(exc, "response", None)
+        if response is None:
+            return None
+        try:
+            return int(getattr(response, "status_code", None))
+        except (TypeError, ValueError):
+            return None
 
     def _postprocess_nodes(
         self, nodes: List[NodeWithScore], query_bundle: Optional[QueryBundle] = None
@@ -781,10 +822,13 @@ class APIReranker(BaseNodePostprocessor):
             data = await self._aperform_rerank_request(payload, headers)
             results = self._extract_rerank_items(data)
         except Exception as exc:
+            self._degraded = True
             logger.warning(
-                "Async rerank request failed after retries (endpoint=%s): %s",
+                "Async rerank request failed after retries (endpoint=%s): %s - "
+                "rerank degraded (status=%s); falling back to retrieval order",
                 self.api_url,
                 exc,
+                self._status_code_of(exc),
             )
             return nodes[: self.top_n]
         return self._apply_results(nodes, results)
@@ -800,7 +844,13 @@ class APIReranker(BaseNodePostprocessor):
                 temperature=0.0,
             )
         except Exception as exc:
-            logger.warning("Async rerank request failed: %s", exc)
+            self._degraded = True
+            logger.warning(
+                "Async rerank request failed: %s - rerank degraded (status=%s); "
+                "falling back to retrieval order",
+                exc,
+                self._status_code_of(exc),
+            )
             return nodes[: self.top_n]
 
         results = self._parse_rerank_response(response, len(nodes))

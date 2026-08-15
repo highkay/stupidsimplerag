@@ -42,6 +42,11 @@ class SourceItem(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     sources: List[SourceItem] = Field(default_factory=list)
+    rerank_degraded: bool = Field(
+        False,
+        description="True when the rerank step degraded (e.g. gateway 429) "
+        "and retrieval order was used as fallback",
+    )
 
 
 class IngestResponse(BaseModel):
