@@ -32,7 +32,12 @@ from openai import OpenAI
 from qdrant_client import QdrantClient, AsyncQdrantClient
 from qdrant_client.http import models as qdrant_models
 from qdrant_client.http.exceptions import UnexpectedResponse
-from tenacity import RetryCallState, retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    RetryCallState,
+    retry,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
 from app.models import (
     GroundingCandidate,
@@ -138,6 +143,8 @@ EMBEDDING_REQUEST_BATCH_SIZE = max(
 EMBEDDING_CONCURRENCY = max(1, int(os.getenv("EMBEDDING_CONCURRENCY", "2")))
 RERANK_MAX_RETRIES = int(os.getenv("RERANK_MAX_RETRIES", "3"))
 RERANK_RETRY_BACKOFF = float(os.getenv("RERANK_RETRY_BACKOFF", "1.5"))
+GROUNDING_MAX_CANDIDATES = max(1, int(os.getenv("GROUNDING_MAX_CANDIDATES", "50")))
+GROUNDING_CONCURRENCY = max(1, int(os.getenv("GROUNDING_CONCURRENCY", "4")))
 fastembed_model_name = os.getenv(
     "FASTEMBED_SPARSE_MODEL", "Qdrant/bm42-all-minilm-l6-v2-attentions"
 )
@@ -859,10 +866,15 @@ class APIReranker(BaseNodePostprocessor):
     @retry(
         reraise=True,
         stop=stop_after_attempt(RERANK_MAX_RETRIES),
-        wait=wait_exponential(
-            multiplier=RERANK_RETRY_BACKOFF,
-            min=RERANK_RETRY_BACKOFF,
+        # CQ-08: jittered exponential backoff spreads thundering-herd retries
+        # from concurrent requests hitting a degraded gateway.
+        # wait = RERANK_RETRY_BACKOFF * 2**(attempt-1) + uniform(0, jitter),
+        # clamped to [0, RERANK_RETRY_BACKOFF * 4].
+        wait=wait_exponential_jitter(
+            initial=RERANK_RETRY_BACKOFF,
             max=RERANK_RETRY_BACKOFF * 4,
+            exp_base=2,
+            jitter=1.0,
         ),
         before_sleep=_log_rerank_retry,
     )
@@ -874,10 +886,12 @@ class APIReranker(BaseNodePostprocessor):
     @retry(
         reraise=True,
         stop=stop_after_attempt(RERANK_MAX_RETRIES),
-        wait=wait_exponential(
-            multiplier=RERANK_RETRY_BACKOFF,
-            min=RERANK_RETRY_BACKOFF,
+        # CQ-08: jittered exponential backoff (see async variant above).
+        wait=wait_exponential_jitter(
+            initial=RERANK_RETRY_BACKOFF,
             max=RERANK_RETRY_BACKOFF * 4,
+            exp_base=2,
+            jitter=1.0,
         ),
         before_sleep=_log_rerank_retry,
     )
@@ -1308,6 +1322,32 @@ def get_query_engine(
 ):
     filters: Optional[MetadataFilters] = None
     filter_items: List[MetadataFilter] = []
+    any_set = {kw.strip().lower() for kw in (keywords_any or []) if kw and kw.strip()}
+    all_set = {kw.strip().lower() for kw in (keywords_all or []) if kw and kw.strip()}
+    if any_set:
+        # AR-02: pre-filter keyword_list in Qdrant so chunks matching a keyword
+        # are not dropped by similarity_top_k truncation before the post-filter
+        # ever sees them. FilterOperator.IN maps to Qdrant MatchAny
+        # (llama-index qdrant adapter 0.9.0); MatchAny on a keyword ARRAY field
+        # matches a point when any array element equals any listed value.
+        filter_items.append(
+            MetadataFilter(
+                key="keyword_list", value=list(any_set), operator=FilterOperator.IN
+            )
+        )
+    for kw in sorted(all_set):
+        # keywords_all: one EQ clause per keyword; all clauses are combined with
+        # AND. EQ maps to MatchValue, and Qdrant matches a point when any element
+        # of the array equals the value, so one clause per keyword enforces
+        # "contains every keyword". Limitation: keyword matching here is exact
+        # and case-sensitive (values are lowercased on both sides only in the
+        # post-filter), so KeywordFilterPostprocessor remains in the chain as a
+        # safety net for alias/case/scope/filename token matches.
+        filter_items.append(
+            MetadataFilter(
+                key="keyword_list", value=kw, operator=FilterOperator.EQ
+            )
+        )
     start_num = _date_str_to_int(start_date)
     end_num = _date_str_to_int(end_date)
     if start_num is not None:
@@ -1369,8 +1409,6 @@ def get_query_engine(
     logger.debug("get_query_engine: parsed rerank_top_n=%s", rerank_top_n)
     sparse_top_k = int(os.getenv("SPARSE_TOP_K", "12"))
     logger.debug("Creating query_engine with APIReranker(top_n=%s)", rerank_top_n)
-    any_set = {kw.strip().lower() for kw in (keywords_any or []) if kw and kw.strip()}
-    all_set = {kw.strip().lower() for kw in (keywords_all or []) if kw and kw.strip()}
 
     postprocessors: List[BaseNodePostprocessor] = [
         ContentFilterPostprocessor(),
@@ -2409,24 +2447,33 @@ async def _ground_single_candidate(
 async def run_grounding_query(
     request: GroundingRequest,
 ) -> GroundingResponse:
+    # AR-06: cap candidate count up front (endpoint maps ValueError -> 400).
+    if len(request.candidates) > GROUNDING_MAX_CANDIDATES:
+        raise ValueError(f"too many candidates; max is {GROUNDING_MAX_CANDIDATES}")
+
     chunks = await _resolve_grounding_chunks(request.document, request.scope)
     if not chunks:
         raise LookupError("document not found")
 
     document = _build_document_info(chunks)
     blocks = _chunk_to_blocks(chunks)
-    candidate_results: List[GroundingResult] = []
-    for candidate in request.candidates:
-        candidate_results.append(
-            await _ground_single_candidate(
+    semaphore = asyncio.Semaphore(GROUNDING_CONCURRENCY)
+
+    async def _ground_limited(candidate: GroundingCandidate) -> GroundingResult:
+        async with semaphore:
+            return await _ground_single_candidate(
                 candidate,
                 blocks,
                 document.summary,
                 max_excerpts=request.max_excerpts,
                 skip_rerank=request.skip_rerank,
             )
-        )
 
+    # gather preserves input order in the returned list even though the
+    # coroutines run concurrently under the semaphore.
+    candidate_results = await asyncio.gather(
+        *(_ground_limited(candidate) for candidate in request.candidates)
+    )
     return GroundingResponse(document=document, candidate_results=candidate_results)
 
 

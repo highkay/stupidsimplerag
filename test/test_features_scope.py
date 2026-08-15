@@ -2,6 +2,7 @@ import datetime
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from llama_index.core.schema import TextNode, NodeWithScore
+from llama_index.core.vector_stores import FilterOperator
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app import core
@@ -222,6 +223,58 @@ def test_keyword_filter_matches_scope_tokens_and_strength_aliases():
     assert KeywordFilterPostprocessor({"long"}, set())._postprocess_nodes([high_node])
     assert KeywordFilterPostprocessor({"weak"}, set())._postprocess_nodes([]) == []
     assert not KeywordFilterPostprocessor({"weak"}, set())._postprocess_nodes([medium_node])
+
+
+def test_get_query_engine_builds_keyword_prefilters():
+    """AR-02: keywords_any/keywords_all must become Qdrant pre-filters on
+    keyword_list so matching chunks are not dropped by top-k truncation."""
+
+    class FakeIndex:
+        def __init__(self):
+            self.kwargs = None
+
+        def as_query_engine(self, **kwargs):
+            self.kwargs = kwargs
+            return MagicMock()
+
+    fake_index = FakeIndex()
+    with patch("app.core._get_index", return_value=fake_index):
+        core.get_query_engine(
+            keywords_any=["NVDA", " GPU "],
+            keywords_all=["财报", "光模块"],
+        )
+
+    filters = fake_index.kwargs["filters"]
+    assert filters is not None
+    items = filters.filters
+    any_items = [
+        f for f in items if f.key == "keyword_list" and f.operator == FilterOperator.IN
+    ]
+    assert len(any_items) == 1
+    assert set(any_items[0].value) == {"nvda", "gpu"}
+    all_items = [
+        f for f in items if f.key == "keyword_list" and f.operator == FilterOperator.EQ
+    ]
+    assert {f.value for f in all_items} == {"光模块", "财报"}
+
+
+def test_get_query_engine_omits_keyword_prefilter_when_empty():
+    class FakeIndex:
+        def __init__(self):
+            self.kwargs = None
+
+        def as_query_engine(self, **kwargs):
+            self.kwargs = kwargs
+            return MagicMock()
+
+    fake_index = FakeIndex()
+    with patch("app.core._get_index", return_value=fake_index):
+        core.get_query_engine()
+
+    filters = fake_index.kwargs["filters"]
+    assert filters is None or not any(
+        f.key == "keyword_list" for f in filters.filters
+    )
 
 
 def test_ensure_hybrid_collection_tolerates_concurrent_create_conflict():

@@ -8,6 +8,7 @@ reranker silently falls back to retrieval order. These tests lock the new
 import httpx
 from llama_index.core import QueryBundle
 from llama_index.core.schema import NodeWithScore, TextNode
+from tenacity.wait import wait_exponential_jitter
 
 from app import core
 from app.models import ChatResponse
@@ -76,6 +77,53 @@ def test_degraded_on_empty_rerank_results(monkeypatch):
 
     result = reranker.postprocess_nodes(nodes, QueryBundle("test query"))
 
+    assert [n.node.get_content() for n in result] == ["alpha", "beta"]
+    assert reranker.degraded is True
+
+
+def test_rerank_retry_wait_uses_jitter():
+    """CQ-08: both sync and async rerank HTTP retry decorators must use a
+    jittered exponential backoff to spread thundering-herd retries."""
+    sync_wait = core.APIReranker._perform_rerank_request.retry.wait
+    async_wait = core.APIReranker._aperform_rerank_request.retry.wait
+
+    assert isinstance(sync_wait, wait_exponential_jitter)
+    assert isinstance(async_wait, wait_exponential_jitter)
+    assert sync_wait.jitter > 0
+
+
+def test_rerank_retries_then_degrades(monkeypatch):
+    """CQ-08: a failing gateway is retried RERANK_MAX_RETRIES times before the
+    reranker degrades to retrieval order."""
+    reranker = _build_reranker(monkeypatch, top_n=2)
+    nodes = _sample_nodes()
+
+    class AlwaysFails:
+        def __init__(self):
+            self.calls = 0
+
+        def post(self, *args, **kwargs):
+            self.calls += 1
+            response = httpx.Response(
+                500,
+                request=httpx.Request("POST", "http://rerank.test/v1/rerank"),
+                json={"error": {"message": "boom"}},
+            )
+            raise httpx.HTTPStatusError(
+                "500 Internal Server Error",
+                request=response.request,
+                response=response,
+            )
+
+    failing_client = AlwaysFails()
+    monkeypatch.setattr(reranker, "_http_client", failing_client)
+    # Neutralize the real backoff sleep; jittered wait strategy is already
+    # covered by test_rerank_retry_wait_uses_jitter.
+    reranker._perform_rerank_request.retry.sleep = lambda seconds: None
+
+    result = reranker.postprocess_nodes(nodes, QueryBundle("test query"))
+
+    assert failing_client.calls == core.RERANK_MAX_RETRIES
     assert [n.node.get_content() for n in result] == ["alpha", "beta"]
     assert reranker.degraded is True
 

@@ -1,12 +1,15 @@
+import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app import core as core_mod
 from app.core import run_grounding_query
 from app.ingest import process_file
-from app.models import GroundingRequest, LLMAnalysis
+from app.models import GroundingRequest, GroundingResult, LLMAnalysis
 
 
 def _make_point(
@@ -320,6 +323,66 @@ async def test_grounding_preserves_semicolon_appendix_lists():
     result = response.candidate_results[0]
     assert result.relevance_tier == "list_only"
     assert result.source_zone == "appendix_list"
+
+
+@pytest.mark.asyncio
+async def test_grounding_rejects_too_many_candidates(monkeypatch):
+    """AR-06: candidates beyond GROUNDING_MAX_CANDIDATES must raise ValueError
+    (mapped to 400 by the endpoint) before any document lookup."""
+    monkeypatch.setattr(core_mod, "GROUNDING_MAX_CANDIDATES", 2)
+    request = GroundingRequest.model_validate(
+        {
+            "document": {"doc_hash": "doc-hash"},
+            "candidates": [
+                {"name": f"c{i}", "candidate_type": "stock"} for i in range(3)
+            ],
+        }
+    )
+
+    with pytest.raises(ValueError, match="too many candidates; max is 2"):
+        await run_grounding_query(request)
+
+
+@pytest.mark.asyncio
+async def test_grounding_parallelizes_and_preserves_candidate_order(monkeypatch):
+    """AR-06: candidates run concurrently under a semaphore, and result order
+    must match input candidate order (gather semantics)."""
+    point = _make_point(filename="order.md", content="正文内容。")
+    finished = []
+
+    async def fake_ground(candidate, blocks, doc_summary, *, max_excerpts, skip_rerank):
+        await asyncio.sleep(0.05)
+        finished.append(candidate.name)
+        return GroundingResult(
+            identifier=candidate.identifier,
+            name=candidate.name,
+            relevance_tier="not_found",
+            source_zone="not_found",
+            source_reason="",
+            candidate_brief="",
+        )
+
+    request = GroundingRequest.model_validate(
+        {
+            "document": {"doc_hash": "doc-hash"},
+            "candidates": [
+                {"name": f"c{i}", "candidate_type": "stock"} for i in range(6)
+            ],
+            "skip_rerank": True,
+        }
+    )
+    monkeypatch.setattr(core_mod, "GROUNDING_CONCURRENCY", 3)
+
+    with patch(
+        "app.core._scroll_points_by_filter", new=AsyncMock(return_value=[point])
+    ), patch("app.core._ground_single_candidate", new=fake_ground):
+        start = time.perf_counter()
+        response = await run_grounding_query(request)
+        elapsed = time.perf_counter() - start
+
+    assert [r.name for r in response.candidate_results] == [f"c{i}" for i in range(6)]
+    # 6 candidates x 0.05s each; concurrency 3 => ~0.10s. Sequential would be ~0.30s.
+    assert elapsed < 0.25
 
 
 def test_grounding_route_returns_404_for_missing_document(client):
