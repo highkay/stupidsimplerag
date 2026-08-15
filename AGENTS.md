@@ -117,6 +117,7 @@
 - 输入：单篇文档选择器（`doc_hash` 优先，或 `filename + scope`）+ 一组 `candidates[]`。
 - 输出：文档摘要、逐候选项 `relevance_tier/source_zone/source_reason/excerpts/candidate_brief`。
 - `skip_rerank=true` 时仍可完全工作。
+- 候选数受 `GROUNDING_MAX_CANDIDATES`（默认 `50`）限制，超出抛 `ValueError`→400；候选在 `GROUNDING_CONCURRENCY`（默认 `4`）信号量下并行处理，结果顺序与输入一致。
 
 1. `POST /chat`
 - 过滤维度：日期范围、filename 精确、filename_contains 模糊、`keywords_any/all`、`scope`。
@@ -143,6 +144,7 @@
 - `filename` 精确匹配
 - `filename_contains` 文本匹配（不区分大小写）
 - `scope` 精确匹配
+- `keyword_list`：`keywords_any` 生成单个 `IN`（MatchAny）条件；`keywords_all` 生成逐关键词 `EQ` 条件（AND 语义）。仅关键词非空时添加。
 - `filenames_in`（LOD 二阶段）
 - `scopes_in`（LOD 二阶段内部使用）
 
@@ -201,6 +203,8 @@
 - `QUERY_MAX_RETRIES`, `QUERY_RETRY_BACKOFF`
 - `BATCH_INGEST_CONCURRENCY`, `BATCH_MAX_FILES`
 - `DOCUMENT_LIST_COUNT_CONCURRENCY`, `DOCUMENT_LIST_MAX_POINTS_TO_SCAN`
+- `GROUNDING_MAX_CANDIDATES`（默认 `50`；grounding 候选数上限，超出抛 ValueError→400）
+- `GROUNDING_CONCURRENCY`（默认 `4`；grounding 候选并行处理信号量）
 - `offline_ingest.py` CLI 额外支持 `--delay-seconds`，用于低负载慢速回填
 
 4. Qdrant

@@ -226,6 +226,8 @@ curl -X POST http://localhost:8000/chat \
 - `TimeDecayPostprocessor`
 - `APIReranker`（可跳过）
 
+`keywords_any` / `keywords_all` 会在 Qdrant 侧对 `keyword_list` 生成前置过滤（`IN`→MatchAny、逐关键词 `EQ` 并集），避免命中切片因 top-k 截断被丢弃；`KeywordFilterPostprocessor` 仍保留在链上作为别名/大小写/scope/filename 标记匹配的兜底。Rerank HTTP 重试采用带抖动的指数退避（`RERANK_RETRY_BACKOFF * 2**(attempt-1) + uniform(0,1)`，上限 `RERANK_RETRY_BACKOFF * 4`）。
+
 3. Rerank 协议兼容
 - `RERANK_API_URL` 包含 `/rerank`：按 rerank endpoint 协议调用。
 - 否则按 OpenAI Chat Completions 协议调用重排模型。
@@ -268,6 +270,8 @@ curl -X POST http://localhost:8000/chat \
 - `SPARSE_TOP_K`
 - `TIME_DECAY_RATE`
 - `RERANK_MAX_INPUT_NODES`（默认 `50`；重排前截断候选数，防止上下文爆炸）
+- `GROUNDING_MAX_CANDIDATES`（默认 `50`；`/grounding/query` 候选数上限，超出返回 400）
+- `GROUNDING_CONCURRENCY`（默认 `4`；grounding 候选并行处理的信号量上限）
 
 ### 并发 / 重试 / 超时（高级）
 
