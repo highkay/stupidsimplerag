@@ -431,6 +431,14 @@ LLM_ROUTER_STATS_INTERVAL=8
 
 模型池会按固定完成事件数输出一次摘要，包含每个 deployment 的累计请求数、成功数、失败数、可重试失败数、EWMA 延迟、熔断状态与最近错误。
 
+错误处理语义（2026-10-24 起）：
+
+- 可重试错误（超时、连接错误、429、5xx、空/畸形响应）会在 retry budget 内**自动换其它 deployment 重试**；不可重试错误（4xx 配置/鉴权）立即抛出。
+- 永久性故障（401/402/403，或 400/404/422 且报文命中 “no provider / does not exist / insufficient / authorization failed” 等）会把该 deployment 隔离（quarantine）至少 5 分钟，且其快速失败不会拉低选型 EWMA（避免坏渠道反而被优先选中）。
+- 熔断器除“连续失败阈值”外还有失败率信号：失败得分按 `score = score*0.8 + 1` 累积、成功按 `score*0.8` 衰减，`score >= 2.5` 即熔断（约对应 50% 以上失败率）。
+- 熔断冷却时间带 ±20% jitter；上游返回 `Retry-After` 时取 `max(cooldown_s, Retry-After)`（上限 300s）。
+- API 边界：`/chat` 与 `/chat/lod` 在上游 429/5xx/超时时返回 503（透传 `Retry-After`），在上游 4xx 配置错误时返回 502；`/ingest` 与 `/ingest/text` 对暂时性分析失败返回 503、对永久性配置错误返回 502。Analyzer 不再重试 4xx 与池耗尽错误。
+
 ## 关联文档
 
 - 维护者/代理协作规则与代码约束：`AGENTS.md`

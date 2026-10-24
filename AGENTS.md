@@ -124,6 +124,7 @@
 - `keywords_any/all` 匹配 `keywords/keyword_list`，也匹配 `scope`、`filename` 中的标签 token；`strong/moderate/weak` 兼容 `high/medium/low`。
 - `skip_rerank`：跳过重排。
 - `skip_generation`：只跑检索，回答由切片拼接兜底。
+- 错误映射：上游 LLM 429/5xx/超时 → 503（透传 `Retry-After`）；上游 4xx 配置错误 → 502；池耗尽 → 503。`/chat/lod` 一致。
 
 2. `POST /chat/lod`
 - 两阶段：L1 选 Top 文档 -> L2 仅在这些文档中检索并生成。

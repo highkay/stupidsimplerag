@@ -417,3 +417,250 @@ def test_route_sync_uses_validator_result(monkeypatch):
     state = runtime._deployment_states[name]
     assert state.total_successes == 1
     assert state.total_failures == 0
+
+def _two_chat_deployments():
+    return [
+        {
+            "name": "chat-primary",
+            "model": "grok-4.20-fast",
+            "weight": 1,
+            "max_inflight": 1,
+            "purposes": ["chat"],
+        },
+        {
+            "name": "chat-secondary",
+            "model": "qwen-3-235b-a22b-instruct-2507",
+            "weight": 1,
+            "max_inflight": 1,
+            "purposes": ["chat"],
+        },
+    ]
+
+
+def _status_error(status: int, message: str = "boom") -> openai_utils.APIStatusError:
+    import httpx as _httpx
+
+    request = _httpx.Request("POST", "http://gateway.example.com/v1/chat/completions")
+    return openai_utils.APIStatusError(
+        message=message, response=_httpx.Response(status, request=request), body=None
+    )
+
+
+def test_route_sync_fails_over_on_retryable_transport_error(monkeypatch):
+    import httpx as _httpx
+
+    llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
+    llm._delegates_by_name["chat-primary"] = _FakeDelegate(_httpx.ReadTimeout("slow"))
+    llm._delegates_by_name["chat-secondary"] = _FakeDelegate(SimpleNamespace(text="ok"))
+
+    result = llm.complete("prompt")
+
+    assert result.text == "ok"
+    states = runtime._deployment_states
+    assert states["chat-primary"].total_failures == 1
+    assert states["chat-primary"].retryable_failures == 1
+    assert states["chat-secondary"].total_successes == 1
+
+
+def test_route_sync_fails_over_on_malformed_sdk_error(monkeypatch):
+    # choices:[] style IndexError from llama-index is treated as empty content.
+    llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
+    llm._delegates_by_name["chat-primary"] = _FakeDelegate(IndexError("list index out of range"))
+    llm._delegates_by_name["chat-secondary"] = _FakeDelegate(SimpleNamespace(text="ok"))
+
+    result = llm.complete("prompt")
+
+    assert result.text == "ok"
+    assert runtime._deployment_states["chat-primary"].retryable_failures == 1
+
+
+def test_route_sync_does_not_fail_over_on_permanent_error(monkeypatch):
+    monkeypatch.setattr(openai_utils.random, "random", lambda: 0.0)
+    llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
+    err = _status_error(403, "Authorization failed")
+    llm._delegates_by_name["chat-primary"] = _FakeDelegate(err)
+    secondary = _FakeDelegate(SimpleNamespace(text="ok"))
+    llm._delegates_by_name["chat-secondary"] = secondary
+
+    with pytest.raises(openai_utils.APIStatusError):
+        llm.complete("prompt")
+
+    assert secondary.complete_calls == 0
+    state = runtime._deployment_states["chat-primary"]
+    assert state.circuit_state == "open"
+    # Quarantine floor: with jitter pinned to 0 the cooldown is exactly 300s.
+    import time as _time
+    assert state.opened_until - _time.monotonic() >= 299.0
+
+
+def test_permanent_failure_quarantines_and_preserves_ewma(monkeypatch):
+    monkeypatch.setattr(openai_utils.random, "random", lambda: 0.0)
+    llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
+
+    lease_ok = runtime.acquire_sync("chat")
+    assert lease_ok.deployment_name == "chat-primary"
+    runtime.release_success_sync(lease_ok, 20.0)
+    ewma_before = runtime._deployment_states["chat-primary"].ewma_latency_ms
+    assert ewma_before == pytest.approx(20000.0)
+
+    # Fail chat-primary specifically (exclude the healthy secondary).
+    lease_bad = runtime.acquire_sync("chat", exclude={"chat-secondary"})
+    assert lease_bad.deployment_name == "chat-primary"
+    runtime.release_failure_sync(lease_bad, 0.2, _status_error(403, "Authorization failed"))
+
+    state = runtime._deployment_states["chat-primary"]
+    assert state.circuit_state == "open"
+    # Quarantine floor is 300s (jitter pinned to 0), not the 30s default.
+    import time as _time
+    assert state.opened_until - _time.monotonic() >= 299.0
+    assert state.ewma_latency_ms == pytest.approx(ewma_before)
+
+    # Quarantined deployment is skipped by subsequent acquires.
+    lease_next = runtime.acquire_sync("chat")
+    assert lease_next.deployment_name == "chat-secondary"
+    runtime.release_success_sync(lease_next, 0.1)
+
+
+def test_error_score_opens_circuit_without_consecutive_failures():
+    config = openai_utils.LLMRouterConfig.model_validate(
+        {
+            "deployments": [
+                {
+                    "name": "chat-primary",
+                    "model": "grok-4.20-fast",
+                    "weight": 1,
+                    "max_inflight": 1,
+                    "failure_threshold": 99,
+                    "cooldown_s": 30,
+                    "purposes": ["chat"],
+                }
+            ],
+            "pools": {
+                "chat": {
+                    "deployments": ["chat-primary"],
+                    "max_inflight": 1,
+                    "retry_budget": 0,
+                    "acquire_timeout_s": 0.05,
+                }
+            },
+        }
+    )
+    runtime = openai_utils.LLMRouterRuntime(config)
+    import httpx as _httpx
+
+    # Pattern f,f,s,f,f: never 3 consecutive, but the failure-rate score trips.
+    for i, outcome in enumerate(["fail", "fail", "ok", "fail", "fail"]):
+        lease = runtime.acquire_sync("chat")
+        if outcome == "ok":
+            runtime.release_success_sync(lease, 0.1)
+        else:
+            runtime.release_failure_sync(lease, 0.1, _httpx.ReadTimeout("slow"))
+
+    assert runtime._deployment_states["chat-primary"].circuit_state == "open"
+
+
+def test_half_open_non_retryable_failure_reopens_circuit():
+    config = openai_utils.LLMRouterConfig.model_validate(
+        {
+            "deployments": [
+                {
+                    "name": "chat-primary",
+                    "model": "grok-4.20-fast",
+                    "weight": 1,
+                    "max_inflight": 1,
+                    "failure_threshold": 1,
+                    "cooldown_s": 30,
+                    "purposes": ["chat"],
+                }
+            ],
+            "pools": {
+                "chat": {
+                    "deployments": ["chat-primary"],
+                    "max_inflight": 1,
+                    "retry_budget": 0,
+                    "acquire_timeout_s": 0.05,
+                }
+            },
+        }
+    )
+    runtime = openai_utils.LLMRouterRuntime(config)
+    import httpx as _httpx
+
+    lease = runtime.acquire_sync("chat")
+    runtime.release_failure_sync(lease, 0.1, _httpx.ReadTimeout("slow"))
+    state = runtime._deployment_states["chat-primary"]
+    assert state.circuit_state == "open"
+
+    # Cooldown elapsed -> next acquire probes in half_open.
+    state.opened_until = 0.0
+    probe = runtime.acquire_sync("chat")
+    assert state.circuit_state == "half_open"
+
+    # A non-retryable, non-permanent failure must re-open the circuit, not
+    # leave the deployment stuck half-open forever.
+    runtime.release_failure_sync(probe, 0.1, ValueError("bad payload"))
+    assert state.circuit_state == "open"
+    assert state.opened_until > 0
+
+
+
+
+def test_route_sync_failover_acquire_failure_surfaces_original_error(monkeypatch):
+    import httpx as _httpx
+
+    llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
+    runtime.config.pools["chat"].acquire_timeout_s = 0.05
+    # Hold the secondary busy so the failover acquire exhausts the pool.
+    held = runtime.acquire_sync("chat", exclude={"chat-primary"})
+    assert held.deployment_name == "chat-secondary"
+    llm._delegates_by_name["chat-primary"] = _FakeDelegate(_httpx.ReadTimeout("slow"))
+
+    with pytest.raises(_httpx.ReadTimeout):
+        llm.complete("prompt")
+
+    runtime.release_success_sync(held, 0.1)
+
+
+def test_half_open_recovery_resets_error_score():
+    config = openai_utils.LLMRouterConfig.model_validate(
+        {
+            "deployments": [
+                {
+                    "name": "chat-primary",
+                    "model": "grok-4.20-fast",
+                    "weight": 1,
+                    "max_inflight": 1,
+                    "failure_threshold": 99,
+                    "cooldown_s": 30,
+                    "purposes": ["chat"],
+                }
+            ],
+            "pools": {
+                "chat": {
+                    "deployments": ["chat-primary"],
+                    "max_inflight": 1,
+                    "retry_budget": 0,
+                    "acquire_timeout_s": 0.05,
+                }
+            },
+        }
+    )
+    runtime = openai_utils.LLMRouterRuntime(config)
+    import httpx as _httpx
+
+    for _ in range(4):
+        lease = runtime.acquire_sync("chat")
+        runtime.release_failure_sync(lease, 0.1, _httpx.ReadTimeout("slow"))
+    state = runtime._deployment_states["chat-primary"]
+    assert state.circuit_state == "open"
+
+    state.opened_until = 0.0
+    probe = runtime.acquire_sync("chat")
+    runtime.release_success_sync(probe, 0.1)
+    assert state.circuit_state == "closed"
+    assert state.error_score == 0.0
+
+    # A single post-recovery failure must NOT immediately re-open the circuit.
+    lease = runtime.acquire_sync("chat")
+    runtime.release_failure_sync(lease, 0.1, _httpx.ReadTimeout("slow"))
+    assert state.circuit_state == "closed"

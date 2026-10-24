@@ -2,13 +2,21 @@ import asyncio
 import json
 import logging
 import os
+import random
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
-from openai import APIConnectionError, APIStatusError, APITimeoutError, InternalServerError, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIResponseValidationError,
+    APIStatusError,
+    APITimeoutError,
+    InternalServerError,
+    RateLimitError,
+)
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from llama_index.core.llms import LLMMetadata, MessageRole
 from llama_index.llms.openai import OpenAI as LlamaOpenAI
@@ -17,6 +25,13 @@ from llama_index.llms.openai import OpenAI as LlamaOpenAI
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+# Permanent deployment faults (bad key, wrong model mapping, no balance) get a
+# long quarantine instead of consuming the transient failure budget.
+_PERMANENT_QUARANTINE_S = 300.0
+# Retryable failures accumulate into a decaying score so chronically flaky
+# deployments trip the breaker even without N consecutive failures.
+_ERROR_SCORE_OPEN_THRESHOLD = 2.5
+_RETRY_AFTER_CAP_S = 300.0
 _ROUTED_PURPOSES = ("chat", "ingest")
 _REMOVED_ROUTER_CONFIG_ENVS = ("LLM_ROUTER_CONFIG", "LLM_ROUTER_CONFIG_FILE")
 _PURPOSE_DEFAULTS = {
@@ -318,6 +333,7 @@ class _DeploymentRuntimeState:
     total_successes: int = 0
     total_failures: int = 0
     retryable_failures: int = 0
+    error_score: float = 0.0
 
 
 @dataclass
@@ -392,7 +408,7 @@ def _is_retryable_exception(exc: Exception) -> bool:
         return True
     if isinstance(exc, APIStatusError):
         return int(getattr(exc, "status_code", 0) or 0) in _RETRYABLE_STATUS_CODES
-    if isinstance(exc, (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError, httpx.ReadError, asyncio.TimeoutError, TimeoutError)):
+    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, asyncio.TimeoutError, TimeoutError)):
         return True
     message = str(exc).lower()
     return any(
@@ -403,10 +419,53 @@ def _is_retryable_exception(exc: Exception) -> bool:
             "rate limit",
             "timed out",
             "timeout",
-            "no active api keys available",
             "connection reset",
         )
     )
+
+
+_PERMANENT_STATUS_CODES = {401, 402, 403}
+_PERMANENT_MESSAGE_TOKENS = (
+    "no provider",
+    "does not exist",
+    "insufficient balance",
+    "authorization failed",
+    "invalid api key",
+    "no active api keys",
+    "unknown model",
+    "model not found",
+)
+
+
+def _is_permanent_exception(exc: Exception) -> bool:
+    """Return True for faults no amount of retrying will fix (bad key/model mapping)."""
+    if isinstance(exc, APIStatusError):
+        status = int(getattr(exc, "status_code", 0) or 0)
+        if status in _PERMANENT_STATUS_CODES:
+            return True
+        if status in (400, 404, 422):
+            message = str(exc).lower()
+            return any(token in message for token in _PERMANENT_MESSAGE_TOKENS)
+        return False
+    return "no active api keys available" in str(exc).lower()
+
+def _retry_after_seconds(exc: Exception) -> Optional[float]:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+# Public aliases for callers outside this module (ingest/main error mapping).
+is_retryable_exception = _is_retryable_exception
+is_permanent_exception = _is_permanent_exception
 
 
 class LLMRouterRuntime:
@@ -478,6 +537,9 @@ class LLMRouterRuntime:
             state.total_successes += 1
             state.last_error = ""
             state.consecutive_failures = 0
+            # Same decay as the failure path: the score approximates a weighted
+            # recent failure count, tripping near a >=50% failure rate.
+            state.error_score *= 0.8
             latency_ms = max(latency_s * 1000.0, 0.0)
             if state.ewma_latency_ms <= 0:
                 state.ewma_latency_ms = latency_ms
@@ -490,6 +552,9 @@ class LLMRouterRuntime:
                     state.circuit_state = "closed"
                     state.half_open_successes = 0
                     state.opened_until = 0.0
+                    # Recovery is a clean slate: without this, the decayed failure
+                    # score lets a single post-recovery failure re-open the circuit.
+                    state.error_score = 0.0
             self._adjust_pool_after_success_locked(lease.pool_name, latency_ms)
             self._stats_events += 1
             self._maybe_log_pool_stats_locked(lease.pool_name)
@@ -499,6 +564,7 @@ class LLMRouterRuntime:
 
     def release_failure_sync(self, lease: _RouterLease, latency_s: float, exc: Exception) -> None:
         retryable = _is_retryable_exception(exc)
+        permanent = _is_permanent_exception(exc)
         with self._lock:
             self._release_locked(lease)
             state = self._deployment_states[lease.deployment_name]
@@ -506,13 +572,42 @@ class LLMRouterRuntime:
             state.total_attempts += 1
             state.total_failures += 1
             state.last_error = str(exc)
-            latency_ms = max(latency_s * 1000.0, 0.0)
-            if state.ewma_latency_ms <= 0:
-                state.ewma_latency_ms = latency_ms
-            else:
-                state.ewma_latency_ms = (state.ewma_latency_ms * 0.7) + (latency_ms * 0.3)
+            # Only retryable failures fold latency into the selection EWMA; a fast
+            # permanent failure (e.g. 200ms 403) must not make the deployment look
+            # attractive to the latency-aware scheduler.
+            if retryable:
+                latency_ms = max(latency_s * 1000.0, 0.0)
+                if state.ewma_latency_ms <= 0:
+                    state.ewma_latency_ms = latency_ms
+                else:
+                    state.ewma_latency_ms = (state.ewma_latency_ms * 0.7) + (latency_ms * 0.3)
+
+            if permanent:
+                # Quarantine permanently broken deployments (bad key, wrong model
+                # mapping, no balance) with a long cooldown instead of letting them
+                # stay in rotation unpenalized. Jitter only stretches the floor,
+                # never drops below it.
+                cooldown_s = max(deployment.cooldown_s, _PERMANENT_QUARANTINE_S) * (1.0 + 0.2 * random.random())
+                state.circuit_state = "open"
+                state.opened_until = time.monotonic() + cooldown_s
+                state.half_open_successes = 0
+                logger.warning(
+                    "LLM router quarantined deployment=%s purpose=%s cooldown=%.1fs reason=%s",
+                    lease.deployment_name,
+                    lease.pool_name,
+                    cooldown_s,
+                    exc,
+                )
+                self._stats_events += 1
+                self._maybe_log_pool_stats_locked(lease.pool_name)
+                return
 
             if not retryable:
+                # Non-retryable but not permanent (e.g. payload validation errors):
+                # no quarantine, but a failed half-open probe must re-open the circuit.
+                if state.circuit_state == "half_open":
+                    state.circuit_state = "open"
+                    state.opened_until = time.monotonic() + deployment.cooldown_s * (1.0 + 0.2 * random.random())
                 self._stats_events += 1
                 self._maybe_log_pool_stats_locked(lease.pool_name)
                 return
@@ -520,14 +615,26 @@ class LLMRouterRuntime:
             state.retryable_failures += 1
             state.consecutive_failures += 1
             state.half_open_successes = 0
-            if state.circuit_state == "half_open" or state.consecutive_failures >= deployment.failure_threshold:
+            state.error_score = state.error_score * 0.8 + 1.0
+            if (
+                state.circuit_state == "half_open"
+                or state.consecutive_failures >= deployment.failure_threshold
+                or state.error_score >= _ERROR_SCORE_OPEN_THRESHOLD
+            ):
+                cooldown_s = deployment.cooldown_s
+                retry_after = _retry_after_seconds(exc)
+                if retry_after is not None:
+                    cooldown_s = max(cooldown_s, min(retry_after, _RETRY_AFTER_CAP_S))
+                # Jitter stretches the cooldown upward only, so we never probe
+                # earlier than the upstream's Retry-After asked.
+                cooldown_s *= 1.0 + 0.2 * random.random()
                 state.circuit_state = "open"
-                state.opened_until = time.monotonic() + deployment.cooldown_s
+                state.opened_until = time.monotonic() + cooldown_s
                 logger.warning(
                     "LLM router opened circuit deployment=%s purpose=%s cooldown=%.1fs reason=%s",
                     lease.deployment_name,
                     lease.pool_name,
-                    deployment.cooldown_s,
+                    cooldown_s,
                     exc,
                 )
             self._adjust_pool_after_failure_locked(lease.pool_name, retryable=retryable, exc=exc)
@@ -866,23 +973,37 @@ class GatewayRoutedLLM(LlamaOpenAI):
         tried: set[str] = set()
         attempts = min(self._retry_budget + 1, max(1, len(self._delegates_by_name)))
         for _ in range(attempts):
-            lease = await self._router.acquire(self._purpose, exclude=tried)
+            try:
+                lease = await self._router.acquire(self._purpose, exclude=tried)
+            except LLMPoolExhaustedError:
+                # Failover acquisition failure must surface the real upstream
+                # error (preserving e.g. 429 + Retry-After), not mask it.
+                if errors:
+                    raise errors[-1]
+                raise
             tried.add(lease.deployment_name)
             delegate = self._delegates_by_name[lease.deployment_name]
             started = time.perf_counter()
             try:
                 result = await getattr(delegate, method_name)(*args, **kwargs)
             except BaseException as exc:
+                if isinstance(exc, (APIResponseValidationError, IndexError)):
+                    # Malformed/empty 200 bodies surfacing as SDK exceptions
+                    # (e.g. choices:[]) are empty-content failures: fail over.
+                    exc = EmptyLLMResponseError(
+                        f"LLM deployment {lease.deployment_name!r} returned a malformed or empty response: {exc}"
+                    )
+                release_exc: Exception = exc if isinstance(exc, Exception) else RuntimeError(f"{type(exc).__name__}: {exc}")
                 try:
-                    await self._router.release_failure(lease, time.perf_counter() - started, exc)
-                except Exception as release_exc:
+                    await self._router.release_failure(lease, time.perf_counter() - started, release_exc)
+                except Exception as release_error:
                     logger.exception(
-                        "Failed to release LLM router lease after request error: %s", release_exc
+                        "Failed to release LLM router lease after request error: %s", release_error
                     )
                 if isinstance(exc, Exception):
                     errors.append(exc)
-                    if not _is_retryable_exception(exc):
-                        raise
+                    if _is_retryable_exception(exc):
+                        continue
                 raise
             else:
                 content_error: Optional[BaseException] = None
@@ -896,14 +1017,15 @@ class GatewayRoutedLLM(LlamaOpenAI):
                         f"LLM deployment {lease.deployment_name!r} returned empty content"
                     )
                 if content_error is not None:
+                    content_release_exc: Exception = content_error if isinstance(content_error, Exception) else RuntimeError(f"{type(content_error).__name__}: {content_error}")
                     try:
                         await self._router.release_failure(
-                            lease, time.perf_counter() - started, content_error
+                            lease, time.perf_counter() - started, content_release_exc
                         )
-                    except Exception as release_exc:
+                    except Exception as release_error:
                         logger.exception(
                             "Failed to release LLM router lease after content validation error: %s",
-                            release_exc,
+                            release_error,
                         )
                     if not isinstance(content_error, Exception):
                         raise content_error
@@ -918,23 +1040,35 @@ class GatewayRoutedLLM(LlamaOpenAI):
         tried: set[str] = set()
         attempts = min(self._retry_budget + 1, max(1, len(self._delegates_by_name)))
         for _ in range(attempts):
-            lease = self._router.acquire_sync(self._purpose, exclude=tried)
+            try:
+                lease = self._router.acquire_sync(self._purpose, exclude=tried)
+            except LLMPoolExhaustedError:
+                if errors:
+                    raise errors[-1]
+                raise
             tried.add(lease.deployment_name)
             delegate = self._delegates_by_name[lease.deployment_name]
             started = time.perf_counter()
             try:
                 result = getattr(delegate, method_name)(*args, **kwargs)
             except BaseException as exc:
+                if isinstance(exc, (APIResponseValidationError, IndexError)):
+                    # Malformed/empty 200 bodies surfacing as SDK exceptions
+                    # (e.g. choices:[]) are empty-content failures: fail over.
+                    exc = EmptyLLMResponseError(
+                        f"LLM deployment {lease.deployment_name!r} returned a malformed or empty response: {exc}"
+                    )
+                release_exc: Exception = exc if isinstance(exc, Exception) else RuntimeError(f"{type(exc).__name__}: {exc}")
                 try:
-                    self._router.release_failure_sync(lease, time.perf_counter() - started, exc)
-                except Exception as release_exc:
+                    self._router.release_failure_sync(lease, time.perf_counter() - started, release_exc)
+                except Exception as release_error:
                     logger.exception(
-                        "Failed to release LLM router lease after request error: %s", release_exc
+                        "Failed to release LLM router lease after request error: %s", release_error
                     )
                 if isinstance(exc, Exception):
                     errors.append(exc)
-                    if not _is_retryable_exception(exc):
-                        raise
+                    if _is_retryable_exception(exc):
+                        continue
                 raise
             else:
                 content_error: Optional[BaseException] = None
@@ -948,14 +1082,15 @@ class GatewayRoutedLLM(LlamaOpenAI):
                         f"LLM deployment {lease.deployment_name!r} returned empty content"
                     )
                 if content_error is not None:
+                    content_release_exc: Exception = content_error if isinstance(content_error, Exception) else RuntimeError(f"{type(content_error).__name__}: {content_error}")
                     try:
                         self._router.release_failure_sync(
-                            lease, time.perf_counter() - started, content_error
+                            lease, time.perf_counter() - started, content_release_exc
                         )
-                    except Exception as release_exc:
+                    except Exception as release_error:
                         logger.exception(
                             "Failed to release LLM router lease after content validation error: %s",
-                            release_exc,
+                            release_error,
                         )
                     if not isinstance(content_error, Exception):
                         raise content_error

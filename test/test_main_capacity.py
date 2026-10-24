@@ -55,9 +55,11 @@ def test_chat_transient_retry_is_skipped(client, monkeypatch):
     monkeypatch.setattr(main_module, "QUERY_MAX_RETRIES", 3)
     monkeypatch.setattr(main_module, "QUERY_RETRY_BACKOFF", 0.01)
     with patch("app.main.get_query_engine", return_value=EmptyEngine()):
-        with pytest.raises(ou.EmptyLLMResponseError):
-            client.post("/chat", json={"query": "unique-empty-q"})
+        response = client.post("/chat", json={"query": "unique-empty-q"})
 
+    # Empty upstream content maps to a retryable 503 at the API boundary,
+    # but the whole-pipeline retry must NOT fire for it.
+    assert response.status_code == 503
     assert calls == 1
 
 
@@ -133,3 +135,71 @@ def test_chat_lod_returns_503_on_exhaustion(client):
 
     assert response.status_code == 503
     assert response.json()["detail"] == "LLM model pool temporarily exhausted; please retry"
+
+def _rate_limit_error():
+    import httpx as _httpx
+    from openai import RateLimitError
+
+    request = _httpx.Request("POST", "http://gateway.example.com/v1/chat/completions")
+    return RateLimitError(
+        message="rps exhausted",
+        response=_httpx.Response(429, request=request, headers={"retry-after": "12"}),
+        body=None,
+    )
+
+
+def _forbidden_error():
+    import httpx as _httpx
+    from openai import APIStatusError
+
+    request = _httpx.Request("POST", "http://gateway.example.com/v1/chat/completions")
+    return APIStatusError(
+        message="Authorization failed",
+        response=_httpx.Response(403, request=request),
+        body=None,
+    )
+
+
+def test_chat_returns_503_with_retry_after_on_upstream_429(client):
+    class RateLimitedEngine:
+        async def aquery(self, query):
+            raise _rate_limit_error()
+
+    with patch("app.main.get_query_engine", return_value=RateLimitedEngine()):
+        response = client.post("/chat", json={"query": "unique-429-q"})
+
+    assert response.status_code == 503
+    assert response.headers.get("retry-after") == "12"
+
+
+def test_chat_returns_502_on_permanent_upstream_error(client):
+    class ForbiddenEngine:
+        async def aquery(self, query):
+            raise _forbidden_error()
+
+    with patch("app.main.get_query_engine", return_value=ForbiddenEngine()):
+        response = client.post("/chat", json={"query": "unique-403-q"})
+
+    assert response.status_code == 502
+
+
+def test_chat_lod_returns_502_on_permanent_upstream_error(client):
+    with patch(
+        "app.main.perform_hierarchical_search",
+        new=AsyncMock(side_effect=_forbidden_error()),
+    ):
+        response = client.post("/chat/lod", json={"query": "unique-lod-403-q"})
+
+    assert response.status_code == 502
+
+
+def test_chat_lod_returns_503_on_upstream_timeout(client):
+    import httpx as _httpx
+
+    with patch(
+        "app.main.perform_hierarchical_search",
+        new=AsyncMock(side_effect=_httpx.ReadTimeout("slow upstream")),
+    ):
+        response = client.post("/chat/lod", json={"query": "unique-lod-timeout-q"})
+
+    assert response.status_code == 503

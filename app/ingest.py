@@ -18,7 +18,14 @@ from app.embedding_budget import (
     get_embedding_input_token_budget,
 )
 from app.models import LLMAnalysis
-from app.openai_utils import EmptyLLMResponseError, _response_content_is_empty, build_llm
+from app.openai_utils import (
+    EmptyLLMResponseError,
+    LLMPoolExhaustedError,
+    _response_content_is_empty,
+    build_llm,
+    is_retryable_exception,
+)
+from openai import APIStatusError
 from app.preprocess import BODY_SECTION_TYPES, LIST_SECTION_TYPES, PreprocessedBlock, split_document_blocks
 from app.time_utils import now_in_app_tz
 from app.utils import extract_date_from_filename
@@ -27,7 +34,16 @@ logger = logging.getLogger(__name__)
 
 
 class DocumentAnalysisError(RuntimeError):
-    """Raised when the ingest LLM dependency fails after all retries."""
+    """Raised when the ingest LLM dependency fails after all retries.
+
+    ``retryable`` tells the API boundary whether the caller should retry
+    later (transient upstream trouble) or treat this as a permanent
+    configuration fault.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def compute_doc_hash(content: str) -> str:
@@ -446,6 +462,15 @@ async def analyze_document(text: str) -> LLMAnalysis:
             except Exception as exc:
                 last_error = exc
                 duration = time.perf_counter() - attempt_start
+                # Never retry permanent config/auth errors or pool exhaustion:
+                # retrying cannot fix them and amplifies load/wait time.
+                if isinstance(exc, LLMPoolExhaustedError) or (
+                    isinstance(exc, APIStatusError) and not is_retryable_exception(exc)
+                ):
+                    logger.error(
+                        "Analyzer aborted on non-retryable error in %.2fs: %s", duration, exc
+                    )
+                    break
                 if attempt >= _llm_retry_attempts:
                     logger.exception(
                         "Analyzer failed after %d attempts duration=%.2fs", attempt, duration
@@ -462,7 +487,12 @@ async def analyze_document(text: str) -> LLMAnalysis:
                 )
                 await asyncio.sleep(delay)
     raise DocumentAnalysisError(
-        f"LLM document analysis failed after {_llm_retry_attempts} attempts"
+        f"LLM document analysis failed after {_llm_retry_attempts} attempts",
+        retryable=(
+            last_error is None
+            or is_retryable_exception(last_error)
+            or isinstance(last_error, LLMPoolExhaustedError)
+        ),
     ) from last_error
 
 

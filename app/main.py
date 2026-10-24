@@ -48,10 +48,18 @@ from app.models import (
     TextIngestRequest,
     DocumentInfo,
 )
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+)
+
 from app.openai_utils import (
     EmptyLLMResponseError,
     LLMPoolExhaustedError,
     get_llm_model_summary,
+    is_permanent_exception,
+    is_retryable_exception,
 )
 from app.time_utils import APP_TIMEZONE, datetime_from_epoch, now_in_app_tz
 from app.utils import get_node_metadata
@@ -102,6 +110,35 @@ def _log_query_retry(retry_state: RetryCallState) -> None:
         exc,
         sleep,
     )
+
+
+def _llm_upstream_http_exception(exc: Exception) -> HTTPException:
+    """Map a terminal LLM upstream error to the correct HTTP status.
+
+    Transient upstream trouble (429/5xx/timeout) -> 503 so callers retry;
+    permanent config/auth errors (400/401/403) -> 502 so callers do not.
+    """
+    if is_retryable_exception(exc) or isinstance(
+        exc, (APITimeoutError, APIConnectionError, EmptyLLMResponseError)
+    ):
+        headers = None
+        response = getattr(exc, "response", None)
+        response_headers = getattr(response, "headers", None)
+        retry_after = response_headers.get("retry-after") if response_headers else None
+        if retry_after:
+            headers = {"Retry-After": retry_after}
+        return HTTPException(
+            status_code=503,
+            detail="LLM upstream temporarily unavailable; please retry later",
+            headers=headers,
+        )
+    if isinstance(exc, APIStatusError) or is_permanent_exception(exc):
+        status = int(getattr(exc, "status_code", 0) or 0)
+        return HTTPException(
+            status_code=502,
+            detail=f"LLM upstream configuration error (status {status}); not retryable",
+        )
+    return HTTPException(status_code=500, detail=str(exc))
 
 
 def _is_transient_query_error(exc: BaseException) -> bool:
@@ -629,7 +666,8 @@ async def ingest_api(
             file.filename, content, ingest_date, force_update=force_update, scope=scope
         )
     except DocumentAnalysisError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        status_code = 503 if getattr(exc, "retryable", True) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     status = "skipped" if skipped else "ok"
     logger.info(
         "Ingest complete file=%s status=%s chunks=%d",
@@ -775,7 +813,8 @@ async def ingest_text_api(request: Request, body: TextIngestRequest) -> IngestRe
             filename, content, ingest_date, force_update=body.force_update, scope=scope
         )
     except DocumentAnalysisError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        status_code = 503 if getattr(exc, "retryable", True) else 502
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     status = "skipped" if skipped else "ok"
     logger.info(
         "Text ingest complete filename=%s status=%s chunks=%d",
@@ -868,6 +907,11 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
                 status_code=503,
                 detail="LLM model pool temporarily exhausted; please retry",
             ) from exc
+        except Exception as exc:
+            # Map every upstream LLM failure class consistently (429/5xx/timeout
+            # -> 503 with Retry-After passthrough; permanent config -> 502).
+            logger.warning("LLM upstream error during chat generation: %s", exc)
+            raise _llm_upstream_http_exception(exc) from exc
         source_nodes = getattr(response, "source_nodes", []) or []
         response_answer = str(response)
 
@@ -937,8 +981,8 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
             detail="LLM model pool temporarily exhausted; please retry",
         ) from exc
     except Exception as exc:
-        logger.error("LOD search failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.warning("LLM upstream error during LOD search: %s", exc)
+        raise _llm_upstream_http_exception(exc) from exc
         
     if not response:
         logger.info(

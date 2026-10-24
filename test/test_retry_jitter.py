@@ -122,3 +122,49 @@ async def test_chat_skip_generation_retry_backoff_is_jittered(monkeypatch):
         assert response.answer
     finally:
         main.CACHE.clear()
+
+class _AlwaysFailExtractor:
+    def __init__(self, exc: Exception):
+        self._exc = exc
+        self.calls = 0
+
+    async def acomplete(self, _prompt):
+        self.calls += 1
+        raise self._exc
+
+
+def _api_status_error(status: int, message: str):
+    import httpx
+    from openai import APIStatusError
+
+    request = httpx.Request("POST", "http://gateway.example.com/v1/chat/completions")
+    return APIStatusError(message=message, response=httpx.Response(status, request=request), body=None)
+
+
+@pytest.mark.asyncio
+async def test_analyze_document_aborts_on_permanent_error(monkeypatch):
+    from app.ingest import DocumentAnalysisError
+
+    extractor = _AlwaysFailExtractor(_api_status_error(403, "Authorization failed"))
+    monkeypatch.setattr(ingest, "extractor_llm", extractor)
+
+    with pytest.raises(DocumentAnalysisError) as exc_info:
+        await analyze_document("一份测试文档正文")
+
+    assert extractor.calls == 1
+    assert exc_info.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_analyze_document_aborts_on_pool_exhaustion_but_stays_retryable(monkeypatch):
+    from app.ingest import DocumentAnalysisError
+    from app.openai_utils import LLMPoolExhaustedError
+
+    extractor = _AlwaysFailExtractor(LLMPoolExhaustedError("no healthy capacity"))
+    monkeypatch.setattr(ingest, "extractor_llm", extractor)
+
+    with pytest.raises(DocumentAnalysisError) as exc_info:
+        await analyze_document("一份测试文档正文")
+
+    assert extractor.calls == 1
+    assert exc_info.value.retryable is True
