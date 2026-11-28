@@ -321,9 +321,10 @@ pytest -q
 - `test/test_features_scope.py` 额外覆盖 scope 去重、文档列表与 scoped 删除行为。
 - `test/test_grounding.py`：独立 grounding 路由、分类结果与新 metadata 测试。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
-- `test/test_api.py`：真实链路测试（依赖可用的 LLM/Embedding/Qdrant）。
+- `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化与测试环境隔离。
+- `test/test_api.py`：真实链路测试（依赖可用的 LLM/Embedding/Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 
-提示：`test/conftest.py` 会把 `COLLECTION_NAME` 改为 `pytest_integration_test`，避免污染默认集合。
+提示：`test/conftest.py` 加载 `.env` 后强制 `QDRANT_HOST=127.0.0.1`、`QDRANT_PORT=1`、`COLLECTION_NAME=test-stupidsimplerag`，测试不会触达 `.env` 中的生产 Qdrant。需要真实链路时设置 `QDRANT_TEST_URL`（写入 `QDRANT_URL` 并启用 `test/test_api.py`）。
 
 ## Docker 与 CI
 

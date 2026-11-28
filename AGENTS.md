@@ -47,6 +47,7 @@
 - `app/core.py`
   - Embedding 封装（OpenAI 原生 + fallback 到兼容 REST）。
   - `APIReranker`（双协议 + 重试 + 同步/异步）：仅网络错误与 429/5xx 重试，4xx 直接降级。
+  - Qdrant store 首次使用时惰性初始化（`_get_vector_store()`），导入 `app.core` 不连接 Qdrant。
   - `get_query_engine()`：统一组装过滤器与后处理器链。
   - Qdrant 文档管理：`adoc_exists`、`delete_nodes_by_filename`、`list_all_documents`。
   - 独立 grounding 查询：单文档 chunks 拉取、候选项命中分类、可选 rerank 精排。
@@ -238,8 +239,9 @@
 - `test/test_embedding_service.py`：embedding 前缀与兼容客户端初始化测试。
 - `test/test_grounding.py`：grounding 请求/响应与新 metadata 测试。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
-- `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）。
-- `test/conftest.py`：测试时集合名覆盖为 `pytest_integration_test`。
+- `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
+- `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化缓存与测试环境隔离。
+- `test/conftest.py`：加载 `.env` 后强制 `QDRANT_HOST=127.0.0.1`、`QDRANT_PORT=1`、`COLLECTION_NAME=test-stupidsimplerag`；未设置 `QDRANT_TEST_URL` 时清除 `QDRANT_URL`。
 
 ## 9. 文档维护约束
 

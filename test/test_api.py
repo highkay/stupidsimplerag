@@ -1,5 +1,14 @@
-from io import BytesIO
+import os
 import time
+from io import BytesIO
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("QDRANT_TEST_URL"),
+    reason="real-service integration test disabled; set QDRANT_TEST_URL to enable",
+)
+
 
 def test_full_workflow_real_service(client):
     """
@@ -12,7 +21,7 @@ def test_full_workflow_real_service(client):
     # 1. Dashboard 连通性
     resp_dash = client.get("/")
     assert resp_dash.status_code == 200
-    assert "pytest_integration_test" in resp_dash.text
+    assert "test-stupidsimplerag" in resp_dash.text
 
     # 2. 上传测试文档 (使用真实逻辑)
     fname = "real_integration_test.md"

@@ -1327,34 +1327,44 @@ def _build_qdrant_store() -> QdrantVectorStore:
     return _create_store(local_client, local_aclient)
 
 
-vector_store = _build_qdrant_store()
-storage_context = StorageContext.from_defaults(vector_store=vector_store)
-_QDRANT_CLIENT_CACHE: QdrantClient | None = getattr(vector_store, "_client", None)
-_QDRANT_ASYNC_CLIENT_CACHE: AsyncQdrantClient | None = getattr(
-    vector_store, "_aclient", None
-)
+_VECTOR_STORE: QdrantVectorStore | None = None
+_VECTOR_STORE_LOCK = threading.Lock()
+_QDRANT_CLIENT_CACHE: QdrantClient | None = None
+_QDRANT_ASYNC_CLIENT_CACHE: AsyncQdrantClient | None = None
 _INDEX_CACHE: VectorStoreIndex | None = None
+
+
+def _get_vector_store() -> QdrantVectorStore:
+    """Build the Qdrant store on first use, so imports need no live Qdrant."""
+    global _VECTOR_STORE
+    if _VECTOR_STORE is None:
+        with _VECTOR_STORE_LOCK:
+            if _VECTOR_STORE is None:
+                _VECTOR_STORE = _build_qdrant_store()
+    return _VECTOR_STORE
 
 
 def _get_index() -> VectorStoreIndex:
     global _INDEX_CACHE
     if _INDEX_CACHE is None:
+        store = _get_vector_store()
         if logger.isEnabledFor(logging.INFO):
             logger.info("Building VectorStoreIndex with hybrid store (cached)")
         _INDEX_CACHE = VectorStoreIndex.from_vector_store(
-            vector_store, storage_context=storage_context
+            store, storage_context=StorageContext.from_defaults(vector_store=store)
         )
     return _INDEX_CACHE
 
 
 def _get_async_client() -> AsyncQdrantClient:
+    _get_vector_store()
     if _QDRANT_ASYNC_CLIENT_CACHE is None:
         raise RuntimeError("Qdrant async client is not initialized")
     return _QDRANT_ASYNC_CLIENT_CACHE
 
 
 def _get_collection_name() -> Optional[str]:
-    return getattr(vector_store, "collection_name", None)
+    return getattr(_get_vector_store(), "collection_name", None)
 
 
 def _unscoped_payload_conditions() -> List[Any]:
@@ -1435,7 +1445,7 @@ async def insert_nodes(nodes: List[TextNode]) -> None:
     elapsed = time.perf_counter() - start
     logger.debug(
         "Qdrant insert complete collection=%s count=%d duration=%.2fs",
-        getattr(vector_store, "collection_name", "unknown"),
+        getattr(_get_vector_store(), "collection_name", "unknown"),
         total_nodes,
         elapsed,
     )
@@ -1676,14 +1686,21 @@ async def perform_hierarchical_search(
 async def get_collection_metrics() -> dict:
     """Expose lightweight collection metrics for the web dashboard (async client)."""
     metrics = {
-        "collection_name": _get_collection_name(),
+        "collection_name": None,
         "vectors_count": None,
         "segments_count": None,
         "status": "uninitialized",
         "points_count": None,
         "error": None,
     }
-    collection = metrics["collection_name"]
+    try:
+        collection = _get_collection_name()
+    except Exception as exc:
+        metrics["status"] = "unreachable"
+        metrics["error"] = str(exc)
+        logger.warning("Qdrant initialization failed: %s", exc)
+        return metrics
+    metrics["collection_name"] = collection
     if not collection:
         return metrics
 

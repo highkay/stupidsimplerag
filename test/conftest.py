@@ -15,11 +15,22 @@ MODEL_CACHE_DIR = PROJECT_ROOT / "model_cache"
 if MODEL_CACHE_DIR.exists():
     os.environ.setdefault("FASTEMBED_CACHE_PATH", str(MODEL_CACHE_DIR))
 
-# 1. 纯净加载 .env，不做任何 Qdrant Host 的硬编码干扰
+# 1. 加载 .env 提供模型等非 Qdrant 配置
 load_dotenv(override=True)
 
-# 2. 仅修改集合名称，防止污染正式数据
-os.environ["COLLECTION_NAME"] = "pytest_integration_test"
+# 2. 默认强制隔离测试与真实 Qdrant：不可达地址 + 独立集合名 + 短超时。
+#    放在 load_dotenv 之后，确保 .env 中的生产地址不会泄进测试进程。
+#    设置 QDRANT_TEST_URL 时改为走真实链路（仍使用测试集合名）。
+os.environ["COLLECTION_NAME"] = "test-stupidsimplerag"
+QDRANT_TEST_URL = os.getenv("QDRANT_TEST_URL", "").strip()
+if QDRANT_TEST_URL:
+    os.environ["QDRANT_URL"] = QDRANT_TEST_URL
+else:
+    os.environ["QDRANT_HOST"] = "127.0.0.1"
+    os.environ["QDRANT_PORT"] = "1"
+    os.environ["QDRANT_CLIENT_TIMEOUT"] = "1"
+    os.environ.pop("QDRANT_URL", None)
+
 
 @pytest.fixture
 def client():
