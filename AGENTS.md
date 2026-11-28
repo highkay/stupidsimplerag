@@ -75,6 +75,7 @@
 - `preload_models.py`：预下载 FastEmbed 稀疏模型。
 - `Dockerfile`：使用 BuildKit cache mount 缓存 `apt`、`pip` 与 FastEmbed 构建依赖；构建期默认从 `HF_ENDPOINT` 下载 BM42 到镜像内 `model_cache`，不依赖本地 `model_cache`。
 - `docker-compose.llama-embedding.yml`：可选覆盖文件，增加独立 `llama.cpp` Embedding 服务，默认运行 `ghcr.io/highkay/stupidsimplerag:${API_IMAGE_TAG:-llama-embedding}`，不会从当前 checkout 自动构建 `api` 镜像，并把 API 切到 1024 维自托管检索栈。
+- 生产部署：基础栈 `/mnt/stupidsimplerag/docker-compose.yml` + 运维者家目录的 `~/stupidsimplerag-ops/deploy-override.yml`（40 位 sha tag）与 `host-override.yml`（资源边界）；完整步骤与防回退约束见 `README.md` 的“生产部署”一节。
 
 ## 4. API 合同（当前实现）
 
@@ -136,7 +137,7 @@
 
 1. `POST /chat`
 - 过滤维度：日期范围、filename 精确、filename_contains 模糊、`keywords_any/all`、`scope`。
-- `keywords_any/all` 匹配 `keywords/keyword_list`，也匹配 `scope`、`filename` 中的标签 token；`strong/moderate/weak` 兼容 `high/medium/low`。
+- `keywords_any/all` 匹配 `keywords/keyword_list`；`strong/moderate/weak` 兼容 `high/medium/low`。已知行为 D18：带关键词过滤时 `scope`/`filename` 标签 token 不参与匹配，见 §5。
 - `skip_rerank`：跳过重排。
 - `skip_generation`：只跑检索，回答由切片拼接兜底；检索失败与生成失败使用同一错误映射。
 - 错误映射：上游 LLM 429/5xx/超时 → 503（透传 `Retry-After`）；上游 4xx 配置错误 → 502；池耗尽 → 503。`/chat/lod` 一致。
@@ -164,6 +165,7 @@
 - `filename_contains` 文本匹配（不区分大小写）
 - `scope` 精确匹配
 - `keyword_list`：`keywords_any` 生成单个 `IN`（MatchAny）条件；`keywords_all` 生成逐关键词 `EQ` 条件（AND 语义）。仅关键词非空时添加。
+- 已知行为 D18（刻意保留，本轮不扩检索语义）：关键词预过滤命中 `keyword_list` 后，`KeywordFilterPostprocessor` 虽然还会从 `scope`/`filename` 抽取标签 token，但 Qdrant 已把 `keyword_list` 不匹配的切片排除，这些 token 无法把任何切片救回，属于不可达分支；不带关键词时该后处理器直接放行。因此对外契约是：`keywords_any/all` 只匹配 `keyword_list`。
 - `doc_identities`（LOD 二阶段：按 L1 选中的精确 `(filename, scope)` 对构造 OR-of-AND 过滤，无 scope 文档用 `IS_EMPTY` 匹配，避免 filenames×scopes 交叉泄漏）
 
 2. Postprocessor 链（按顺序）
@@ -228,10 +230,12 @@
 - `DOCUMENT_LIST_COUNT_CONCURRENCY`, `DOCUMENT_LIST_MAX_POINTS_TO_SCAN`
 - `GROUNDING_MAX_CANDIDATES`（默认 `50`；grounding 候选数上限，超出抛 ValueError→400）
 - `GROUNDING_CONCURRENCY`（默认 `4`；grounding 候选并行处理信号量）
+- `RAG_API_BASE`（`offline_ingest.py` 的 `--api-base` 默认值，默认 `http://localhost:8000`）
 - `offline_ingest.py` CLI 额外支持 `--delay-seconds`，用于低负载慢速回填
 
 4. Qdrant
 - `QDRANT_HOST`, `QDRANT_PORT`, `QDRANT_HTTPS`, `QDRANT_URL`, `QDRANT_API_KEY`, `QDRANT_CLIENT_TIMEOUT`, `COLLECTION_NAME`
+- `QDRANT_TEST_URL`（仅 `test/conftest.py` 读取；设置后写入 `QDRANT_URL` 并启用 `test/test_api.py`，否则强制隔离到 `127.0.0.1:1`）
 
 5. Docker / 端口 / 自托管 Embedding
 - `API_PUBLIC_PORT`, `QDRANT_PUBLIC_PORT`, `API_IMAGE_TAG`, `EMBEDDING_PUBLIC_PORT`
@@ -253,16 +257,31 @@
 
 ## 8. 测试现状
 
-- `test/test_features_scope.py`：mock 测试（scope 与 LOD 路由行为）。
-- `test/test_embedding_service.py`：embedding 前缀与兼容客户端初始化测试。
-- `test/test_grounding.py`：grounding 请求/响应与新 metadata 测试。
-- `test/test_grounding_regression.py`：生产回归 fixture（7 样本）的 tier 与缺失样本测试。
-- `test/test_ingest_pipeline_version.py`：`force_update` 流水线版本快路径与 `pipeline_version` metadata 测试。
-- `test/test_ingest_dedupe.py`：同文档 in-flight 合并、串行化与锁回收测试。
-- `test/test_ingest_replacement.py`：空产出清理、收缩尾部裁剪、入口 hash 一致、旧 hash 集合精确删除、删除失败 503 测试。
-- `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
-- `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
+`pytest -q --ignore=test/test_api.py` 为 257 项 mock/隔离套件；`test/test_api.py` 需 `QDRANT_TEST_URL` 才启用。
+
+- `test/test_features_scope.py`：scope 透传/去重、文档列表与 scoped 删除、LOD 路由。
+- `test/test_embedding_service.py`、`test/test_embedding_budget.py`：embedding 前缀与兼容客户端初始化、入库 token 预算与批处理。
+- `test/test_grounding.py`、`test/test_grounding_regression.py`：grounding 请求/响应与新 metadata；生产回归 fixture（6 篇文档 + 1 个缺失样本）的 tier 与 404 语义，覆盖 skip_rerank 两种模式。
+- `test/test_preprocess_zoning.py`：分区启发式与入库/查询分区契约。
+- `test/test_ingest_chunking.py`、`test/test_ingest_llm_parsing.py`：切分与 LLM 响应解析。
+- `test/test_ingest_pipeline_version.py`：`force_update` 流水线版本快路径与 `pipeline_version` metadata。
+- `test/test_ingest_dedupe.py`：同文档 in-flight 合并、串行化与锁回收。
+- `test/test_ingest_replacement.py`：空产出清理、收缩尾部裁剪、入口 hash 一致、旧 hash 集合精确删除、删除失败 503。
+- `test/test_chat_lod_contract.py`：`/chat` 降级不缓存、LOD 透传与真实 `rerank_degraded`、L2 `(filename, scope)` 精确过滤。
+- `test/test_main_capacity.py`：main 容量/scheduler 行为。
+- `test/test_llm_router.py`：模型池路由、failover 与校验失败计数。
+- `test/test_infra_error_mapping.py`：基础设施故障的 503 终态映射。
+- `test/test_observability_logs.py`：ingest 阶段耗时与 grounding 请求日志信号。
+- `test/test_rerank_degraded.py`：rerank 降级标志与 `rerank_degraded` 字段。
+- `test/test_retry_jitter.py`：各重试层退避抖动。
+- `test/test_rrf_fusion.py`：RRF 融合模式。
+- `test/test_payload_index.py`：payload index 失败可见、已存在索引不降级重建。
 - `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化缓存与测试环境隔离。
+- `test/test_reset_qdrant.py`：集合重建。
+- `test/test_audit_collection.py`：对账脚本。
+- `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理。
+- `test/test_ui_console.py`：UI 控制台路由与响应模型。
+- `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 - `test/conftest.py`：加载 `.env` 后强制 `QDRANT_HOST=127.0.0.1`、`QDRANT_PORT=1`、`COLLECTION_NAME=test-stupidsimplerag`；未设置 `QDRANT_TEST_URL` 时清除 `QDRANT_URL`。
 
 ## 9. 文档维护约束

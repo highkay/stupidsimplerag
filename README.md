@@ -46,6 +46,8 @@ docker compose up -d
 
 默认 `docker-compose.yml` 使用镜像 `ghcr.io/highkay/stupidsimplerag:latest`：
 
+> 仅限本地试用。`:latest` 是会被 CI 覆盖的移动 tag，生产部署一律按下一节固定到 commit sha。
+
 - API: `http://localhost:8005`（容器内 8000）
 - Qdrant: `http://localhost:6333`
 
@@ -83,6 +85,8 @@ Vulkan 模式要求宿主机可用 `/dev/dri`，并且容器需加入 `video` gr
 pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
+
+需要可复现版本时改用 `pip install -r requirements.lock`（版本锁定快照，Windows 专用包带 `sys_platform == "win32"` 标记）。
 
 ## HTTP API
 
@@ -170,7 +174,7 @@ uvicorn app.main:app --reload
 - `start_date` / `end_date`
 - `filename`（精确匹配）
 - `filename_contains`（不区分大小写模糊匹配）
-- `keywords_any` / `keywords_all`（匹配 `keywords/keyword_list`，也匹配 `scope`、`filename` 中的标签 token；`strong/moderate/weak` 兼容 `high/medium/low`）
+- `keywords_any` / `keywords_all`（匹配 `keyword_list`；`strong/moderate/weak` 兼容 `high/medium/low`。已知行为 D18：关键词过滤生效时只匹配 `keyword_list`，`scope`/`filename` 标签 token 不参与，详见 `AGENTS.md` §5）
 - `scope`
 - `skip_rerank`（跳过重排）
 - `skip_generation`（仅返回切片，不调用生成）
@@ -238,7 +242,7 @@ curl -X POST http://localhost:8000/chat \
 - `TimeDecayPostprocessor`
 - `APIReranker`（可跳过）
 
-`keywords_any` / `keywords_all` 会在 Qdrant 侧对 `keyword_list` 生成前置过滤（`IN`→MatchAny、逐关键词 `EQ` 并集），避免命中切片因 top-k 截断被丢弃；`KeywordFilterPostprocessor` 仍保留在链上作为别名/大小写/scope/filename 标记匹配的兜底。Rerank 重试采用带抖动的指数退避（`RERANK_RETRY_BACKOFF * 2**(attempt-1) + uniform(0,1)`，上限 `RERANK_RETRY_BACKOFF * 4`），且只对网络传输错误与 HTTP 429/5xx 重试；400/401/404/422 等客户端错误直接降级到检索顺序。
+`keywords_any` / `keywords_all` 会在 Qdrant 侧对 `keyword_list` 生成前置过滤（`IN`→MatchAny、逐关键词 `EQ` 并集），避免命中切片因 top-k 截断被丢弃；`KeywordFilterPostprocessor` 随后在同一批候选上按 `keyword_list`/`keywords` 复核（含别名与小写归一）。已知行为 D18：该后处理器还会从 `scope`/`filename` 抽取标签 token，但 Qdrant 预过滤已把 `keyword_list` 不匹配的切片排除，这些 token 无法把任何切片救回，因此在带关键词的请求中不可达；不带关键词时后处理器直接放行。Rerank 重试采用带抖动的指数退避（`RERANK_RETRY_BACKOFF * 2**(attempt-1) + uniform(0,1)`，上限 `RERANK_RETRY_BACKOFF * 4`），且只对网络传输错误与 HTTP 429/5xx 重试；400/401/404/422 等客户端错误直接降级到检索顺序。
 
 3. Rerank 协议兼容
 - `RERANK_API_URL` 包含 `/rerank`：按 rerank endpoint 协议调用。
@@ -269,6 +273,7 @@ curl -X POST http://localhost:8000/chat \
 - `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_DOCUMENT_PREFIX`（为空时保持旧行为；Jina retrieval 建议分别设为 `Query:` / `Document:`）
 - `RERANK_API_URL`, `RERANK_API_KEY`, `RERANK_MODEL`
 - `QDRANT_HOST`, `QDRANT_PORT`, `QDRANT_URL`, `QDRANT_API_KEY`, `COLLECTION_NAME`
+- `QDRANT_TEST_URL`（仅测试；设置后 `test/conftest.py` 将其写入 `QDRANT_URL` 并启用 `test/test_api.py`）
 - `API_PUBLIC_PORT`, `QDRANT_PUBLIC_PORT`, `API_IMAGE_TAG`
 - `GUNICORN_WORKERS`, `GUNICORN_THREADS`
 - `EMBEDDING_PUBLIC_PORT`, `EMBEDDING_GGUF_HOST_PATH`, `EMBEDDING_GGUF_FILE`
@@ -331,14 +336,16 @@ curl -X POST http://localhost:8000/chat \
 pytest -q
 ```
 
-当前测试构成：
+当前为 mock/隔离套件（`--ignore=test/test_api.py` 时 257 项），构成：
 
-- `test/test_features_scope.py`：Mock 测试（scope 透传、LOD 路由）。
-- `test/test_features_scope.py` 额外覆盖 scope 去重、文档列表与 scoped 删除行为。
-- `test/test_grounding.py`：独立 grounding 路由、分类结果与新 metadata 测试。
-- `test/test_grounding_regression.py`：读取生产回归 fixture，断言 6 篇文档的 tier 与缺失样本的 404 语义，覆盖 skip_rerank 两种模式。
-- `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
-- `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化与测试环境隔离。
+- `test/test_features_scope.py`：scope 透传、去重、文档列表与 scoped 删除、LOD 路由。
+- `test/test_grounding.py`、`test/test_grounding_regression.py`：grounding 路由与 tier 判定；后者读取 6 篇真实文档 fixture + 1 个缺失样本，覆盖 skip_rerank 两种模式。
+- `test/test_preprocess_zoning.py`：分区启发式与入库/查询分区契约。
+- `test/test_ingest_chunking.py`、`test/test_ingest_llm_parsing.py`、`test/test_ingest_dedupe.py`、`test/test_ingest_pipeline_version.py`、`test/test_ingest_replacement.py`：切分、LLM 响应解析、并发合并、`pipeline_version` 快路径与替换清理。
+- `test/test_embedding_budget.py`、`test/test_embedding_service.py`、`test/test_rerank_degraded.py`、`test/test_retry_jitter.py`、`test/test_llm_router.py`、`test/test_infra_error_mapping.py`：embedding 预算/前缀、rerank 降级、退避抖动、模型池路由与错误映射。
+- `test/test_chat_lod_contract.py`、`test/test_main_capacity.py`、`test/test_ui_console.py`、`test/test_observability_logs.py`：`/chat` 与 LOD 契约、容量/scheduler、UI 路由与日志信号。
+- `test/test_payload_index.py`、`test/test_qdrant_isolation.py`、`test/test_reset_qdrant.py`：payload index、导入期不依赖 Qdrant、集合重建。
+- `test/test_audit_collection.py`、`test/test_offline_ingest.py`、`test/test_rrf_fusion.py`：对账脚本、离线入库与 RRF 融合。
 - `test/test_api.py`：真实链路测试（依赖可用的 LLM/Embedding/Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 
 提示：`test/conftest.py` 加载 `.env` 后强制 `QDRANT_HOST=127.0.0.1`、`QDRANT_PORT=1`、`COLLECTION_NAME=test-stupidsimplerag`，测试不会触达 `.env` 中的生产 Qdrant。需要真实链路时设置 `QDRANT_TEST_URL`（写入 `QDRANT_URL` 并启用 `test/test_api.py`）。
@@ -358,6 +365,93 @@ pytest -q
   - `ghcr.io/highkay/stupidsimplerag:latest`
   - `ghcr.io/highkay/stupidsimplerag:<commit_sha>`
   - `ghcr.io/highkay/stupidsimplerag:llama-embedding`
+
+## 生产部署（固定 sha 镜像）
+
+生产机（`192.168.1.11`）不把仓库 checkout 当部署来源。基础栈是 `/mnt/stupidsimplerag/docker-compose.yml`（其 `api` 默认是移动 tag：仓库里是 `ghcr.io/highkay/stupidsimplerag:latest`，生产副本是 `ghcr.1ms.run/highkay/stupidsimplerag:latest`），镜像版本与资源边界由运维者家目录下的持久 override 覆盖（重启、拉取新代码都不会丢）：
+
+- `~/stupidsimplerag-ops/deploy-override.yml`：把 `api` 固定到 CI 产出的 40 位 commit sha tag。
+- `~/stupidsimplerag-ops/host-override.yml`：qdrant `mem_limit`、healthcheck、`depends_on: service_healthy` 与日志轮转。
+
+以下命令全部在生产机执行（`ssh highkay@192.168.1.11`）；`.env` 由基础栈的 `env_file` 读取，端口来自 `API_PUBLIC_PORT`（默认 `8005`）。
+
+### 1. 选定并校验镜像
+
+```bash
+SHA=20bfb16549e6c676a15d79d3d67a6a7923a8af88   # 替换为要部署的 40 位 commit sha
+docker manifest inspect ghcr.io/highkay/stupidsimplerag:$SHA
+```
+
+只有 `manifest inspect` 返回 manifest JSON（而不是 `no such manifest`）才继续；若拉取失败，可临时改用镜像镜像源 `ghcr.1ms.run/highkay/stupidsimplerag:$SHA`，但 override 里仍写同一 sha。
+
+### 2. 写入 deploy override
+
+```bash
+mkdir -p ~/stupidsimplerag-ops
+cat > ~/stupidsimplerag-ops/deploy-override.yml <<EOF
+services:
+  api:
+    image: ghcr.io/highkay/stupidsimplerag:${SHA}
+EOF
+cat ~/stupidsimplerag-ops/deploy-override.yml
+```
+
+### 3. 拉取并核对 digest
+
+```bash
+timeout 600 docker pull ghcr.io/highkay/stupidsimplerag:$SHA
+docker image inspect ghcr.io/highkay/stupidsimplerag:$SHA --format '{{index .RepoDigests 0}}'
+```
+
+### 4. 部署（三层 compose 链）
+
+```bash
+cd /mnt/stupidsimplerag
+docker compose -f docker-compose.yml -f ~/stupidsimplerag-ops/deploy-override.yml -f ~/stupidsimplerag-ops/host-override.yml up -d
+```
+
+qdrant 回放约 3 分钟时 `depends_on: service_healthy` 会让 `api` 等到 qdrant healthy 再启动；不要在回放期间重跑命令。ssh 会话容易被中断，长命令建议用 `setsid nohup` 或 `tmux` 脱离会话执行。
+
+### 5. 部署后验证
+
+```bash
+docker inspect stupidsimplerag-api-1 --format '{{.Config.Image}}|{{.State.Status}}'
+docker exec stupidsimplerag-api-1 python -c "import app.openai_utils as o; print(hasattr(o,'_is_permanent_exception'), hasattr(o,'_retry_after_seconds'))"
+curl -sS --max-time 10 http://127.0.0.1:8005/health
+```
+
+期望：镜像为 40 位 sha、状态 `running`、两个符号都为 `True`、health 返回 `{"status":"ok"}`。
+
+### 6. 回滚
+
+```bash
+PREV_SHA=20bfb16549e6c676a15d79d3d67a6a7923a8af88   # 替换为要回滚到的 40 位 sha
+cat > ~/stupidsimplerag-ops/deploy-override.yml <<EOF
+services:
+  api:
+    image: ghcr.io/highkay/stupidsimplerag:${PREV_SHA}
+EOF
+cd /mnt/stupidsimplerag
+docker compose -f docker-compose.yml -f ~/stupidsimplerag-ops/deploy-override.yml -f ~/stupidsimplerag-ops/host-override.yml up -d api
+```
+
+回滚只改 `deploy-override.yml`，不改基础栈与 qdrant 数据。
+
+### 7. 离线备份 / 恢复（可选）
+
+GHCR 或 CI 不可用时，用镜像 tar 保底：
+
+```bash
+docker save ghcr.io/highkay/stupidsimplerag:$SHA | gzip > ~/stupidsimplerag-ops/stupidsimplerag-$SHA.tar.gz
+docker load < ~/stupidsimplerag-ops/stupidsimplerag-$SHA.tar.gz
+```
+
+### 8. 防回退红线
+
+- 永不 `docker pull :latest` / `:llama-embedding`，也不要在不带 `-f ~/stupidsimplerag-ops/deploy-override.yml` 的情况下执行 `docker compose up -d` 或 `docker compose pull`：基础栈的 `api` 默认是移动 tag，一次 pull 就会静默退回旧构建（2026-08 的镜像曾在生产以 `ghcr.1ms.run/highkay/stupidsimplerag:latest` 运行）。
+- 每次部署后先看 `docker inspect stupidsimplerag-api-1 --format '{{.Config.Image}}'`：不是 40 位 sha 就说明 override 没进链，立即补 `-f` 重跑。
+- `API_IMAGE_TAG` 只影响 `docker-compose.llama-embedding.yml` 的默认镜像，不参与生产 pin。
+- 生产固定用 sha 后，`docker compose config` 里的 `image:` 必须是 `ghcr.io/highkay/stupidsimplerag:<sha>`，不是 `latest`。
 
 ## 迁移到 1024 维 Embedding
 
