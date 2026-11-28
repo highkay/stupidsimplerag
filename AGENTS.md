@@ -174,10 +174,13 @@
 - `heading_path`
 - `is_list_zone`
 - `is_qa_zone`
+- `pipeline_version`
 - `scope`（可选）
 
 补充：`_node_to_source()` 会从节点 metadata 显式回填 `scope` 到 `SourceItem.scope`；
 若节点无该字段则返回 `null`。
+补充：`app/core.py` 的 `_chunk_to_blocks()` 优先信任入库 payload 的 `section_type` / `is_list_zone`；
+仅当 payload 缺少这些字段时才用 `app/preprocess.py` 的启发式重新分区。
 补充：节点 ID 会纳入 `scope`，避免相同内容跨 scope 写入时冲突。
 
 ## 7. 环境变量（代码中实际读取）

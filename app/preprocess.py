@@ -6,7 +6,7 @@ import re
 
 HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*$")
 QA_PREFIX_RE = re.compile(r"^\s*(?:Q[:：]|A[:：]|问[:：]|答[:：])", re.IGNORECASE)
-LIST_BULLET_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
+LIST_BULLET_RE = re.compile(r"^\s*(?:[-*+●·]\s+|\d+[.)]\s+|\d+、\s*)")
 TABLE_ROW_RE = re.compile(r"^\s*\|.+\|\s*$")
 APPENDIX_HINTS = (
     "相关标的",
@@ -44,45 +44,71 @@ def _contains_appendix_hint(text: str) -> bool:
     return any(keyword in haystack for keyword in APPENDIX_HINTS)
 
 
+TEXT_SEPARATORS = ("、", "，", ",", "；", ";", "/")
+PROSE_LINE_ENDINGS = ("；", ";", "：", ":")
+SENTENCE_ENDINGS = ("。", "！", "？")
+
+
 def _looks_like_table_block(text: str) -> bool:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
     table_lines = [line for line in lines if TABLE_ROW_RE.match(line)]
-    if len(table_lines) >= 2:
-        return True
-    return any(line.count("|") >= 2 for line in lines[:3]) and len(lines) >= 2
+    if len(table_lines) < 2:
+        return False
+    non_table_lines = [line for line in lines if not TABLE_ROW_RE.match(line)]
+    return all(line.startswith("#") for line in non_table_lines)
 
 
 def _looks_like_short_delimited_list(text: str) -> bool:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return False
-    sentence_punctuation = ("。", "！", "？")
-    if any(any(mark in line for mark in sentence_punctuation) for line in lines):
+    if any(any(mark in line for mark in SENTENCE_ENDINGS) for line in lines):
+        return False
+    if any(line.endswith(PROSE_LINE_ENDINGS) for line in lines):
         return False
     max_len = max((len(line) for line in lines), default=0)
     short_lines = [line for line in lines if len(line) <= 80]
     if len(short_lines) >= 3 and len(short_lines) == len(lines):
-        return max_len <= 24
+        has_separator = any(separator in line for line in lines for separator in TEXT_SEPARATORS)
+        if has_separator and max_len <= 24:
+            return True
     joined = " ".join(lines)
-    delimiters = (
-        joined.count("、")
-        + joined.count(",")
-        + joined.count("，")
-        + joined.count("；")
-        + joined.count(";")
-        + joined.count("/")
-    )
+    delimiters = sum(joined.count(separator) for separator in TEXT_SEPARATORS)
     return delimiters >= 2 and max_len <= 36
 
 
-def _looks_like_list_block(text: str, heading_path: str | None) -> bool:
+def _is_appendix_hint_line(line: str) -> bool:
+    stripped = (line or "").strip().lstrip("#").strip()
+    return (
+        bool(stripped)
+        and len(stripped) <= 40
+        and any(stripped.startswith(keyword) for keyword in APPENDIX_HINTS)
+    )
+
+
+def _looks_like_list_block(
+    text: str,
+    heading_path: str | None,
+    *,
+    appendix_hint: bool = False,
+) -> bool:
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
         return False
     bullet_lines = [line for line in lines if LIST_BULLET_RE.match(line)]
-    appendix_hint = _contains_appendix_hint(heading_path or "") or _contains_appendix_hint(lines[0])
-    if appendix_hint and (bullet_lines or _looks_like_short_delimited_list(text)):
+    has_appendix_hint = (
+        appendix_hint
+        or _contains_appendix_hint(heading_path or "")
+        or _is_appendix_hint_line(lines[0])
+    )
+    if has_appendix_hint and (bullet_lines or _looks_like_short_delimited_list(text)):
         return True
+    if any(any(mark in line for mark in SENTENCE_ENDINGS) for line in lines):
+        return False
+    if all(line.endswith(PROSE_LINE_ENDINGS) for line in lines):
+        return False
     return len(bullet_lines) >= 3 or _looks_like_short_delimited_list(text)
 
 
@@ -101,6 +127,7 @@ def classify_document_block(
     *,
     heading_path: str | None = None,
     force_title: bool = False,
+    appendix_hint: bool = False,
 ) -> tuple[str, bool, bool]:
     stripped = (text or "").strip()
     if not stripped:
@@ -111,7 +138,7 @@ def classify_document_block(
         return "qa", False, True
     if _looks_like_table_block(stripped):
         return "appendix_table", True, False
-    if _looks_like_list_block(stripped, heading_path):
+    if _looks_like_list_block(stripped, heading_path, appendix_hint=appendix_hint):
         return "appendix_list", True, False
     return "body", False, False
 
@@ -165,7 +192,12 @@ def summarize_chunk_blocks(
     return section_type, heading_path, bucket == "list", bucket == "qa"
 
 
-def split_document_blocks(content: str, *, allow_title: bool = True) -> list[PreprocessedBlock]:
+def split_document_blocks(
+    content: str,
+    *,
+    allow_title: bool = True,
+    base_heading_path: str | None = None,
+) -> list[PreprocessedBlock]:
     text = _normalize_text(content)
     if not text.strip():
         return []
@@ -173,7 +205,8 @@ def split_document_blocks(content: str, *, allow_title: bool = True) -> list[Pre
     blocks: list[PreprocessedBlock] = []
     heading_stack: list[str] = []
     pending_heading_line: str | None = None
-    current_heading_path: str | None = None
+    current_heading_path: str | None = base_heading_path
+    appendix_hint_active = _contains_appendix_hint(base_heading_path or "")
     buffer: list[str] = []
     emitted_title = False
 
@@ -185,6 +218,7 @@ def split_document_blocks(content: str, *, allow_title: bool = True) -> list[Pre
             stripped,
             heading_path=current_heading_path,
             force_title=force_title,
+            appendix_hint=appendix_hint_active,
         )
         blocks.append(
             PreprocessedBlock(
@@ -215,6 +249,7 @@ def split_document_blocks(content: str, *, allow_title: bool = True) -> list[Pre
                 heading_stack = heading_stack[: level - 1]
                 heading_stack.append(heading_text)
                 current_heading_path = " / ".join(heading_stack)
+                appendix_hint_active = _contains_appendix_hint(heading_text)
                 if allow_title and not emitted_title and not blocks:
                     emit_block(raw_line.strip(), force_title=True)
                     emitted_title = True
@@ -225,6 +260,10 @@ def split_document_blocks(content: str, *, allow_title: bool = True) -> list[Pre
         if not raw_line.strip():
             flush_buffer()
             continue
+
+        if _is_appendix_hint_line(raw_line):
+            flush_buffer()
+            appendix_hint_active = True
 
         if pending_heading_line:
             buffer.append(pending_heading_line)

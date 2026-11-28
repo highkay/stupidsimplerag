@@ -215,9 +215,9 @@ curl -X POST http://localhost:8000/chat \
 - `scope` 参与文档身份；同内容可在不同 scope 中并存。
 
 1.1 grounding metadata
-- `process_file()` 会额外写入 `doc_summary`、`section_type`、`section_order`、`block_index`、`chunk_index`、`heading_path`、`is_list_zone`、`is_qa_zone`。
+- `process_file()` 会额外写入 `doc_summary`、`section_type`、`section_order`、`block_index`、`chunk_index`、`heading_path`、`is_list_zone`、`is_qa_zone`、`pipeline_version`。
 - 这些字段服务于 `/grounding/query`，不会改变 `/chat` 与 `/chat/lod` 的请求/响应合同。
-- 当前切块不是“整篇文档固定 512 token 生切”。实现会先做 `split_document_blocks()` 语义分区，再对连续 `title/body` block 做合并，并按文档规模对正文 chunk 做自适应放大（默认 `512 -> 768 -> 1024 -> 1536 -> 3072`）；几十万字的超大正文会直接使用更大的 chunk 以降低 embedding 次数，而 `qa` / `appendix_list` / `appendix_table` 仍保持小块以保留 grounding 精度。
+- 当前切块不是“整篇文档固定 512 token 生切”。实现会先做 `split_document_blocks()` 语义分区，再对连续 `body` block 做合并（首个 `title` block 保留标签，避免标题被正文吞并），并按文档规模对正文 chunk 做自适应放大（默认 `512 -> 768 -> 1024 -> 1536 -> 3072`）；几十万字的超大正文会直接使用更大的 chunk 以降低 embedding 次数，而 `qa` / `appendix_list` / `appendix_table` 仍保持小块以保留 grounding 精度。
 - 当 embedding 后端暴露 `/tokenize`（例如自托管 `llama.cpp`）时，`process_file()` 会对大 chunk 做最终输入 token 准入检查；若拼上 `doc_summary` / `Tags` / `Document:` 前缀后仍超过预算，会在写入前递降 rechunk，避免把超长 node 直接打进 embedding 服务。
 - `analyze_document()` 的分析上下文采用 head+tail 窗口（上限 `INGEST_ANALYSIS_CHAR_LIMIT`，默认 `8000` 字符）：文档超过上限时保留头部 `LIMIT - min(2000, LIMIT//4)` 字符与尾部 `min(2000, LIMIT//4)` 字符，中间以 `...[中段内容省略]...` 占位，避免长文档只截头部导致文末名单/附录（相关标的、受益标的、股票池等 `APPENDIX_HINTS`）漏出摘要与关键词提取上下文。
 

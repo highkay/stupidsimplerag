@@ -8,7 +8,7 @@ import pytest
 
 from app import core as core_mod
 from app.core import run_grounding_query
-from app.ingest import process_file
+from app.ingest import PIPELINE_VERSION, process_file
 from app.models import GroundingRequest, GroundingResult, LLMAnalysis
 
 
@@ -209,7 +209,7 @@ async def test_grounding_does_not_use_generated_stock_short_name_without_context
 
 
 @pytest.mark.asyncio
-async def test_grounding_ignores_stale_list_metadata_for_pdf_body_chunk():
+async def test_grounding_trusts_stored_appendix_label_for_labeled_chunk():
     content = """<<<< FILE_START: 276654 >>>>
 ---
 ## 附件内容（自动转换）
@@ -249,9 +249,11 @@ async def test_grounding_ignores_stale_list_metadata_for_pdf_body_chunk():
         )
 
     result = response.candidate_results[0]
-    assert result.relevance_tier == "body_grounded"
-    assert result.source_zone == "body"
-    assert result.excerpts[0].section_type == "body"
+    # The ingest label is trusted at the block level. Tier-level protection for
+    # stale labels is handled by the body-override rule (plan todo 6).
+    assert result.relevance_tier == "list_only"
+    assert result.source_zone == "appendix_list"
+    assert result.excerpts[0].section_type == "appendix_list"
 
 
 @pytest.mark.asyncio
@@ -420,10 +422,15 @@ async def test_process_file_adds_grounding_metadata():
         )
 
     assert nodes
-    metadata = nodes[0].metadata
+    assert all(
+        node.metadata["pipeline_version"] == PIPELINE_VERSION for node in nodes
+    )
+    title_nodes = [node for node in nodes if node.metadata["section_type"] == "title"]
+    body_nodes = [node for node in nodes if node.metadata["section_type"] == "body"]
+    assert title_nodes
+    assert body_nodes
+    metadata = body_nodes[0].metadata
     assert metadata["doc_summary"].startswith("本文分析AI光模块行业")
-    assert metadata["section_type"] == "body"
-    assert "section_type" in metadata
     assert "chunk_index" in metadata
     assert "is_list_zone" in metadata
     assert metadata["is_list_zone"] is False

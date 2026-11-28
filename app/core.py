@@ -2185,29 +2185,47 @@ def _chunk_to_blocks(chunks: List[_GroundingChunk]) -> List[_GroundingBlock]:
     blocks: List[_GroundingBlock] = []
     seen: set[tuple[str, str]] = set()
     for chunk in chunks:
-        local_blocks = split_document_blocks(chunk.original_text, allow_title=False)
+        metadata_heading_path = chunk.metadata.get("heading_path")
+        stored_section_type = chunk.metadata.get("section_type")
+        stored_is_list_zone = chunk.metadata.get("is_list_zone")
+        stored_is_qa_zone = chunk.metadata.get("is_qa_zone")
+        has_stored_label = bool(stored_section_type) or stored_is_list_zone is not None
+        trusted_section_type: str | None = None
+        if has_stored_label:
+            if stored_section_type:
+                trusted_section_type = str(stored_section_type)
+            elif stored_is_list_zone:
+                trusted_section_type = "appendix_list"
+            elif stored_is_qa_zone:
+                trusted_section_type = "qa"
+            else:
+                trusted_section_type = "body"
+
+        local_blocks = split_document_blocks(
+            chunk.original_text,
+            allow_title=False,
+            base_heading_path=metadata_heading_path,
+        )
         if not local_blocks:
             section_type, is_list_zone, is_qa_zone = classify_document_block(
                 chunk.original_text,
-                heading_path=chunk.metadata.get("heading_path"),
+                heading_path=metadata_heading_path,
             )
             local_blocks = [
                 type("FallbackBlock", (), {
                     "text": chunk.original_text,
                     "section_type": section_type,
-                    "heading_path": chunk.metadata.get("heading_path"),
+                    "heading_path": metadata_heading_path,
                     "is_list_zone": is_list_zone,
                     "is_qa_zone": is_qa_zone,
                 })()
             ]
 
-        metadata_heading_path = chunk.metadata.get("heading_path")
-
         for local_index, block in enumerate(local_blocks):
             block_text = str(block.text or "").strip()
             if not block_text:
                 continue
-            section_type = block.section_type
+            section_type = trusted_section_type or block.section_type
             heading_path = block.heading_path or metadata_heading_path
 
             signature = (section_type, re.sub(r"\s+", "", block_text))
