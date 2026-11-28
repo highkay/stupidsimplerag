@@ -8,7 +8,7 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 from app import core
 from app.core import KeywordFilterPostprocessor, _ensure_hybrid_collection, perform_hierarchical_search
 from app.ingest import DocumentAnalysisError, compute_doc_hash, process_file
-from app.main import _parse_epoch_date
+from app.main import IngestOutcome, _parse_epoch_date
 from app.models import LLMAnalysis
 
 @pytest.fixture
@@ -112,7 +112,7 @@ def test_ingest_text_default_date_uses_app_timezone(client):
         doc_hash: str | None = None,
     ):
         captured["ingest_date"] = ingest_date
-        return [], False, "fake_hash"
+        return IngestOutcome([], False, "fake_hash")
 
     with patch("app.main.now_in_app_tz", return_value=fixed_now), patch(
         "app.main._process_and_insert_content", new=AsyncMock(side_effect=_fake_process)

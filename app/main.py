@@ -8,7 +8,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional
 
 import httpx
 from cachetools import TTLCache
@@ -27,7 +27,9 @@ from tenacity import (
 from llama_index.core import QueryBundle
 from llama_index.core.schema import TextNode
 from app.core import (
+    DocPipelineState,
     adoc_exists,
+    get_doc_pipeline_state,
     run_grounding_query,
     get_collection_metrics,
     get_query_engine,
@@ -37,7 +39,12 @@ from app.core import (
     perform_hierarchical_search,
     shutdown_resources,
 )
-from app.ingest import DocumentAnalysisError, compute_doc_hash, process_file
+from app.ingest import (
+    DocumentAnalysisError,
+    PIPELINE_VERSION,
+    compute_doc_hash,
+    process_file,
+)
 from app.models import (
     GroundingRequest,
     GroundingResponse,
@@ -426,6 +433,38 @@ def _generate_answer_from_nodes(nodes: List, limit: int = 3) -> str:
     return "\n\n".join(snippets)
 
 
+class IngestOutcome(NamedTuple):
+    nodes: List[TextNode]
+    skipped: bool
+    doc_hash: str
+    reused_chunks: Optional[int] = None
+
+
+def _can_reuse_existing_doc(
+    existing_doc: Optional[DocPipelineState], doc_hash: str
+) -> bool:
+    return (
+        existing_doc is not None
+        and existing_doc.complete
+        and existing_doc.doc_hashes == {doc_hash}
+        and existing_doc.pipeline_versions == {PIPELINE_VERSION}
+    )
+
+
+def _build_ingest_response(
+    *, filename: str, scope: Optional[str], outcome: IngestOutcome
+) -> IngestResponse:
+    reused = outcome.reused_chunks is not None
+    return IngestResponse(
+        status="skipped" if outcome.skipped else "ok",
+        chunks=outcome.reused_chunks if reused else len(outcome.nodes),
+        filename=filename,
+        doc_hash=outcome.doc_hash,
+        scope=scope,
+        reused=reused,
+    )
+
+
 async def _process_and_insert_content(
     filename: str,
     content: str,
@@ -433,7 +472,7 @@ async def _process_and_insert_content(
     force_update: bool = False,
     scope: Optional[str] = None,
     doc_hash: Optional[str] = None,
-) -> tuple[List[TextNode], bool, str]:
+) -> IngestOutcome:
     """
     Shared helper to run expensive processing & DB insert without blocking the event loop.
     """
@@ -457,7 +496,22 @@ async def _process_and_insert_content(
             doc_hash,
             scope,
         )
-        return [], True, doc_hash
+        return IngestOutcome([], True, doc_hash)
+
+    if force_update:
+        existing_doc = await get_doc_pipeline_state(filename, scope=scope)
+        if _can_reuse_existing_doc(existing_doc, doc_hash):
+            logger.info(
+                "Reusing existing document file=%s doc_hash=%s scope=%s chunks=%d pipeline_version=%d (force_update no-op)",
+                filename,
+                doc_hash,
+                scope,
+                len(existing_doc.chunk_indices),
+                PIPELINE_VERSION,
+            )
+            return IngestOutcome(
+                [], False, doc_hash, reused_chunks=len(existing_doc.chunk_indices)
+            )
 
     start = time.perf_counter()
     nodes = await process_file(
@@ -512,7 +566,7 @@ async def _process_and_insert_content(
         filename,
         total_elapsed,
     )
-    return nodes, False, doc_hash
+    return IngestOutcome(nodes, False, doc_hash)
 
 
 async def _process_and_insert_content_deduped(
@@ -522,7 +576,7 @@ async def _process_and_insert_content_deduped(
     *,
     force_update: bool = False,
     scope: Optional[str] = None,
-) -> tuple[List[TextNode], bool, str]:
+) -> IngestOutcome:
     scope = _normalize_scope(scope)
     doc_hash = compute_doc_hash(content)
     doc_key = _ingest_doc_key(filename, scope)
@@ -620,16 +674,11 @@ async def _ingest_single_upload(upload: UploadFile, force_update: bool = False, 
         )
         content = _decode_upload_bytes(raw_bytes, upload.filename)
         ingest_date = _extract_upload_date(upload)
-        nodes, skipped, doc_hash = await _process_and_insert_content_deduped(
+        outcome = await _process_and_insert_content_deduped(
             upload.filename, content, ingest_date, force_update=force_update, scope=scope
         )
-        status = "skipped" if skipped else "ok"
-        result = IngestResponse(
-            status=status,
-            chunks=len(nodes),
-            filename=upload.filename,
-            doc_hash=doc_hash,
-            scope=scope,
+        result = _build_ingest_response(
+            filename=upload.filename, scope=scope, outcome=outcome
         )
         logger.info(
             "Batch ingest processed file=%s status=%s chunks=%d",
@@ -662,24 +711,24 @@ async def ingest_api(
     content = _decode_upload_bytes(raw_bytes, file.filename)
     ingest_date = _extract_upload_date(file)
     try:
-        nodes, skipped, doc_hash = await _process_and_insert_content_deduped(
+        outcome = await _process_and_insert_content_deduped(
             file.filename, content, ingest_date, force_update=force_update, scope=scope
         )
     except DocumentAnalysisError as exc:
         status_code = 503 if getattr(exc, "retryable", True) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
-    status = "skipped" if skipped else "ok"
+    result = _build_ingest_response(
+        filename=file.filename, scope=scope, outcome=outcome
+    )
     logger.info(
         "Ingest complete file=%s status=%s chunks=%d",
-        file.filename,
-        status,
-        len(nodes),
+        result.filename,
+        result.status,
+        result.chunks,
     )
-    if status == "ok":
+    if result.status == "ok":
         _clear_query_cache(f"ingest file={file.filename}")
-    return IngestResponse(
-        status=status, chunks=len(nodes), filename=file.filename, doc_hash=doc_hash, scope=scope
-    )
+    return result
 
 
 @app.post("/ingest/batch", response_model=List[IngestResponse])
@@ -809,24 +858,24 @@ async def ingest_text_api(request: Request, body: TextIngestRequest) -> IngestRe
         len(content),
     )
     try:
-        nodes, skipped, doc_hash = await _process_and_insert_content_deduped(
+        outcome = await _process_and_insert_content_deduped(
             filename, content, ingest_date, force_update=body.force_update, scope=scope
         )
     except DocumentAnalysisError as exc:
         status_code = 503 if getattr(exc, "retryable", True) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
-    status = "skipped" if skipped else "ok"
+    result = _build_ingest_response(
+        filename=filename, scope=scope, outcome=outcome
+    )
     logger.info(
         "Text ingest complete filename=%s status=%s chunks=%d",
-        filename,
-        status,
-        len(nodes),
+        result.filename,
+        result.status,
+        result.chunks,
     )
-    if status == "ok":
+    if result.status == "ok":
         _clear_query_cache(f"ingest_text filename={filename}")
-    return IngestResponse(
-        status=status, chunks=len(nodes), filename=filename, doc_hash=doc_hash, scope=scope
-    )
+    return result
 
 
 @app.post("/chat", response_model=ChatResponse)

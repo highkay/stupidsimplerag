@@ -7,7 +7,7 @@ import datetime
 import asyncio
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, List, Optional, Tuple
+from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -1861,6 +1861,78 @@ class TimeDecayPostprocessor(BaseNodePostprocessor):
         return nodes
 
 
+class DocPipelineState(NamedTuple):
+    """Snapshot of the chunks stored for one ``(filename, scope)`` document."""
+
+    doc_hashes: set[str]
+    chunk_indices: set[int]
+    pipeline_versions: set[Any]
+
+    @property
+    def complete(self) -> bool:
+        return _chunk_indices_are_complete(self.chunk_indices)
+
+
+def _chunk_indices_are_complete(chunk_indices: set[int]) -> bool:
+    if not chunk_indices:
+        return False
+    return min(chunk_indices) == 0 and len(chunk_indices) == max(chunk_indices) + 1
+
+
+async def get_doc_pipeline_state(
+    filename: str, scope: Optional[str] = None
+) -> Optional[DocPipelineState]:
+    """Return identity, chunk indices, and pipeline versions for a scoped filename.
+
+    ``None`` means the document is absent or the lookup failed; callers then
+    take the normal recompute path.
+    """
+    if not filename:
+        return None
+
+    try:
+        collection = _get_collection_name()
+        if not collection:
+            return None
+
+        client = _get_async_client()
+        flt = _build_scoped_filter(filename=filename, scope=scope)
+        doc_hashes: set[str] = set()
+        chunk_indices: set[int] = set()
+        pipeline_versions: set[Any] = set()
+        offset = None
+        while True:
+            points, next_offset = await client.scroll(
+                collection_name=collection,
+                scroll_filter=flt,
+                with_payload=["doc_hash", "chunk_index", "pipeline_version"],
+                with_vectors=False,
+                limit=256,
+                offset=offset,
+            )
+            for point in points:
+                payload = point.payload or {}
+                doc_hashes.add(payload.get("doc_hash"))
+                chunk_index = payload.get("chunk_index")
+                if isinstance(chunk_index, int):
+                    chunk_indices.add(chunk_index)
+                pipeline_versions.add(payload.get("pipeline_version"))
+            if not points or next_offset is None:
+                break
+            offset = next_offset
+        if not chunk_indices:
+            return None
+        return DocPipelineState(doc_hashes, chunk_indices, pipeline_versions)
+    except Exception as exc:
+        logger.warning(
+            "get_doc_pipeline_state check failed filename=%s scope=%s: %s",
+            filename,
+            scope,
+            exc,
+        )
+        return None
+
+
 async def adoc_exists(doc_hash: str, scope: Optional[str] = None) -> bool:
     """Return True if collection already has a payload with the given doc_hash (async)."""
     if not doc_hash:
@@ -1895,7 +1967,7 @@ async def adoc_exists(doc_hash: str, scope: Optional[str] = None) -> bool:
             offset = next_offset
         if not chunk_indices:
             return False
-        if len(chunk_indices) != max(chunk_indices) + 1 or min(chunk_indices) != 0:
+        if not _chunk_indices_are_complete(chunk_indices):
             logger.warning(
                 "doc_hash=%s scope=%s exists but incomplete (%d of %d chunks); re-ingesting to heal",
                 doc_hash,

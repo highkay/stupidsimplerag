@@ -32,6 +32,10 @@ from app.utils import extract_date_from_filename
 
 logger = logging.getLogger(__name__)
 
+# Bump when chunking, analysis, or embedding input changes. force_update can
+# reuse an identical document only when every stored chunk carries this value.
+PIPELINE_VERSION = 1
+
 
 class DocumentAnalysisError(RuntimeError):
     """Raised when the ingest LLM dependency fails after all retries.
@@ -635,6 +639,7 @@ async def process_file(
                     "heading_path": block.heading_path,
                     "is_list_zone": block.is_list_zone,
                     "is_qa_zone": block.is_qa_zone,
+                    "pipeline_version": PIPELINE_VERSION,
                 }
                 if scope:
                     node_metadata["scope"] = scope
