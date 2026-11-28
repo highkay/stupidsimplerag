@@ -184,7 +184,7 @@ async def test_title_block_survives_merge_into_chunk_metadata():
                 keywords=["国新文化"],
             )
         ),
-    ), patch("app.ingest.count_embedding_input_tokens", return_value=None):
+    ), patch("app.ingest.acount_embedding_input_tokens", new=AsyncMock(return_value=None)):
         nodes = await process_file(
             "issuer.md",
             "# 国新文化回购报告\n\n国新文化发布回购股份报告书。",
