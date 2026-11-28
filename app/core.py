@@ -7,7 +7,7 @@ import datetime
 import asyncio
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -17,6 +17,7 @@ from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, TextNode
 from llama_index.core.vector_stores import (
+    FilterCondition,
     FilterOperator,
     MetadataFilter,
     MetadataFilters,
@@ -1477,11 +1478,16 @@ def get_query_engine(
     keywords_all: Optional[List[str]] = None,
     time_decay_rate: Optional[float] = None,
     scope: Optional[str] = None,
-    filenames_in: Optional[List[str]] = None,
-    scopes_in: Optional[List[str]] = None,
+    doc_identities: Optional[List[Tuple[str, Optional[str]]]] = None,
 ):
+    """Build the /chat query engine.
+
+    doc_identities carries exact (filename, scope) pairs (scope None = doc
+    without a scope payload) and is used by the LOD L2 stage to restrict the
+    focused search to the documents L1 actually selected.
+    """
     filters: Optional[MetadataFilters] = None
-    filter_items: List[MetadataFilter] = []
+    filter_items: List[Union[MetadataFilter, MetadataFilters]] = []
     any_set = {kw.strip().lower() for kw in (keywords_any or []) if kw and kw.strip()}
     all_set = {kw.strip().lower() for kw in (keywords_all or []) if kw and kw.strip()}
     if any_set:
@@ -1549,15 +1555,37 @@ def get_query_engine(
         filter_items.append(
             MetadataFilter(key="scope", value=scope, operator=FilterOperator.EQ)
         )
-    elif scopes_in:
+    if doc_identities:
+        # Exact (filename, scope) identities: one OR branch per selected doc.
+        # A flat "filename IN (...) AND scope IN (...)" cross product would
+        # also match unselected combos of a selected filename with another
+        # selected doc's scope, leaking docs the L1 stage did not choose.
+        # The qdrant adapter supports nested MetadataFilters and IS_EMPTY
+        # (docs whose payload lacks the scope key entirely).
+        identity_blocks = []
+        for doc_filename, doc_scope in doc_identities:
+            pair_items = [
+                MetadataFilter(
+                    key="filename", value=doc_filename, operator=FilterOperator.EQ
+                )
+            ]
+            if doc_scope:
+                pair_items.append(
+                    MetadataFilter(
+                        key="scope", value=doc_scope, operator=FilterOperator.EQ
+                    )
+                )
+            else:
+                pair_items.append(
+                    MetadataFilter(
+                        key="scope", value=None, operator=FilterOperator.IS_EMPTY
+                    )
+                )
+            identity_blocks.append(MetadataFilters(filters=pair_items))
         filter_items.append(
-            MetadataFilter(key="scope", value=scopes_in, operator=FilterOperator.IN)
+            MetadataFilters(filters=identity_blocks, condition=FilterCondition.OR)
         )
-    if filenames_in:
-        filter_items.append(
-            MetadataFilter(key="filename", value=filenames_in, operator=FilterOperator.IN)
-        )
-        
+
     if filter_items:
         filters = MetadataFilters(filters=filter_items)
 
@@ -1589,6 +1617,29 @@ def get_query_engine(
     )
 
 
+@dataclass
+class LODSearchResult:
+    """Outcome of the LOD two-stage search.
+
+    response holds the L2 generation response (None when skip_generation);
+    nodes holds the L2 retrieval-only nodes (set when skip_generation);
+    rerank_degraded reports the L2 reranker's real fallback state.
+    """
+
+    response: Any = None
+    nodes: Optional[List[Any]] = None
+    rerank_degraded: bool = False
+
+
+def get_engine_rerank_degraded(engine: Any) -> bool:
+    """True when any node postprocessor of the engine is in a degraded
+    fallback state (only APIReranker sets this flag)."""
+    return any(
+        getattr(processor, "degraded", False)
+        for processor in (getattr(engine, "_node_postprocessors", []) or [])
+    )
+
+
 async def perform_hierarchical_search(
     query: str,
     scope: Optional[str] = None,
@@ -1599,12 +1650,18 @@ async def perform_hierarchical_search(
     keywords_any: Optional[List[str]] = None,
     keywords_all: Optional[List[str]] = None,
     top_docs: int = 3,
-):
+    skip_rerank: bool = False,
+    skip_generation: bool = False,
+) -> Optional[LODSearchResult]:
     """
     Two-stage retrieval (LOD):
     1. Retrieve potential chunks (L1)
-    2. Aggregate by filename to find Top N relevant documents
+    2. Aggregate by document identity to find Top N relevant documents
     3. Re-retrieve/Re-rank focused strictly on those documents (L2)
+
+    skip_rerank/skip_generation mirror the /chat contract: skip_rerank drops
+    the rerank step entirely; skip_generation keeps L2 retrieval-only and
+    returns its nodes instead of a generated response.
     """
     logger.info(
         "Starting hierarchical search query=%r scope=%s filename=%s contains=%s",
@@ -1614,20 +1671,16 @@ async def perform_hierarchical_search(
         filename_contains,
     )
     
-    # L1: Fast retrieval (skip rerank for speed, or keep it for better L1 precision? 
-    # Let's keep rerank to ensure the "Summary" (if matched) actually bubbles up.
-    # But to save cost, we might skip it or use a cheaper one. 
-    # For now, reuse standard logic but maybe just retrieval.)
-    
-    # We use get_query_engine to get a retriever-like object.
-    # We'll use the query engine's retrieve method.
+    # L1: fast retrieval for document selection only. Hybrid scores are enough
+    # to rank documents, so L1 never spends a rerank call; the single rerank
+    # budget of a LOD request lives in the focused L2 stage.
     engine_l1 = get_query_engine(
         start_date=start_date,
         end_date=end_date,
         filename=filename,
         filename_contains=filename_contains,
         scope=scope,
-        skip_rerank=False, # Use rerank to get quality candidates for document selection
+        skip_rerank=True,
         keywords_any=keywords_any,
         keywords_all=keywords_all,
     )
@@ -1652,42 +1705,39 @@ async def perform_hierarchical_search(
             
     sorted_docs = sorted(doc_scores.items(), key=lambda x: x[1], reverse=True)
     top_doc_keys = [x[0] for x in sorted_docs[:top_docs]]
-    top_files = list(dict.fromkeys(fname for fname, _node_scope in top_doc_keys))
-    selected_scopes = [node_scope for _fname, node_scope in top_doc_keys]
-    top_scopes = [
-        node_scope
-        for node_scope in dict.fromkeys(selected_scopes)
-        if node_scope
-    ]
-    l2_scopes_in = None if scope or not selected_scopes or not all(selected_scopes) else top_scopes
     logger.info("L1 identified top %d docs: %s", len(top_doc_keys), top_doc_keys)
-    
-    if not top_files:
+
+    if not top_doc_keys:
         return None
 
-    # L2: Focused Search
-    # We restrict search to these files. 
-    # We can perform generation here.
+    # L2: Focused Search. Restrict retrieval to the exact (filename, scope)
+    # identities L1 selected: no other-scope variant of a selected filename
+    # and no other filename inside a selected scope may leak into the focused
+    # stage (a flat filenames x scopes cross product would allow both).
     engine_l2 = get_query_engine(
         start_date=start_date,
         end_date=end_date,
-        filename=None, # We use filenames_in
+        filename=None,  # identities restrict filenames exactly
         filename_contains=filename_contains,
-        filenames_in=top_files,
+        doc_identities=top_doc_keys,
         scope=scope,
-        scopes_in=l2_scopes_in,
         keywords_any=keywords_any,
         keywords_all=keywords_all,
-        skip_rerank=False, # Rerank again within the focused set? Yes, to order chunks for context.
-        # We assume L1 rerank was coarse or global. L2 is focused.
-        # Actually, if we already reranked in L1, maybe we just use those nodes?
-        # But L1 might have missed some chunks from the "good doc" because of global Top K.
-        # L2 brings ALL relevant chunks from the "good doc" into scope (if we used a higher top_k for L2?)
-        # Let's trust standard Top K but constrained to these docs.
+        skip_rerank=skip_rerank,  # the single rerank of a LOD request lives here
     )
-    
+
+    if skip_generation:
+        nodes_l2 = await engine_l2.aretrieve(QueryBundle(query))
+        return LODSearchResult(
+            nodes=nodes_l2,
+            rerank_degraded=get_engine_rerank_degraded(engine_l2),
+        )
+
     response = await engine_l2.aquery(query)
-    return response
+    return LODSearchResult(
+        response=response,
+        rerank_degraded=get_engine_rerank_degraded(engine_l2),
+    )
 
 
 async def get_collection_metrics() -> dict:

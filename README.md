@@ -169,6 +169,8 @@ uvicorn app.main:app --reload
 - `skip_rerank`（跳过重排）
 - `skip_generation`（仅返回切片，不调用生成）
 
+`skip_rerank` / `skip_generation` 同样适用于 `/chat/lod`（透传两阶段检索）；`/chat/lod` 的 `rerank_degraded` 返回 L2 重排的真实降级状态，`skip_generation=true` 时回答由切片拼接兜底。
+
 `/chat` 与 `/chat/lod` 的响应 `sources[]` 会返回 `filename/date/score/keywords/text/scope`，
 其中 `scope` 从切片 metadata 透传；无该字段时为 `null`。
 
@@ -238,6 +240,7 @@ curl -X POST http://localhost:8000/chat \
 4. 缓存行为
 - `/chat` 结果使用 TTLCache（1h）。
 - 缓存键包含 query、日期范围、文件过滤、关键词过滤、skip 标志、scope。
+- `rerank_degraded=true` 的降级结果不写缓存，避免把降级排序固化到 TTL 内。
 - 任一入库接口成功写入新切片后会清空查询缓存。
 - `/chat/lod` 当前不缓存。
 

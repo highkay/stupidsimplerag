@@ -128,12 +128,15 @@
 - 过滤维度：日期范围、filename 精确、filename_contains 模糊、`keywords_any/all`、`scope`。
 - `keywords_any/all` 匹配 `keywords/keyword_list`，也匹配 `scope`、`filename` 中的标签 token；`strong/moderate/weak` 兼容 `high/medium/low`。
 - `skip_rerank`：跳过重排。
-- `skip_generation`：只跑检索，回答由切片拼接兜底。
+- `skip_generation`：只跑检索，回答由切片拼接兜底；检索失败与生成失败使用同一错误映射。
 - 错误映射：上游 LLM 429/5xx/超时 → 503（透传 `Retry-After`）；上游 4xx 配置错误 → 502；池耗尽 → 503。`/chat/lod` 一致。
+- 查询缓存：成功结果写入 TTLCache（1h）；`rerank_degraded=true` 的降级结果不写缓存，避免把降级排序固化到 TTL 内。
 
 2. `POST /chat/lod`
-- 两阶段：L1 选 Top 文档 -> L2 仅在这些文档中检索并生成。
-- 过滤维度与 `/chat` 对齐：L2 会保留日期、filename、filename_contains、keywords 与 scope 过滤。
+- 两阶段：L1 选 Top 文档（仅检索，不重排）-> L2 仅在这些文档内检索并生成（LOD 请求唯一的重排阶段）。
+- `skip_rerank` / `skip_generation` 与 `/chat` 一致透传；`skip_generation=true` 时 L2 只检索，回答由切片拼接兜底。
+- `rerank_degraded` 返回 L2 重排的真实降级状态，不是固定值。
+- 过滤维度与 `/chat` 对齐：L2 会保留日期、filename_contains、keywords 与 scope 过滤，并按 L1 选中的精确 `(filename, scope)` 对过滤（无 scope 文档用 payload 缺失匹配）。
 - 当前不接入缓存。
 
 ### 4.4 文档管理
@@ -151,8 +154,7 @@
 - `filename_contains` 文本匹配（不区分大小写）
 - `scope` 精确匹配
 - `keyword_list`：`keywords_any` 生成单个 `IN`（MatchAny）条件；`keywords_all` 生成逐关键词 `EQ` 条件（AND 语义）。仅关键词非空时添加。
-- `filenames_in`（LOD 二阶段）
-- `scopes_in`（LOD 二阶段内部使用）
+- `doc_identities`（LOD 二阶段：按 L1 选中的精确 `(filename, scope)` 对构造 OR-of-AND 过滤，无 scope 文档用 `IS_EMPTY` 匹配，避免 filenames×scopes 交叉泄漏）
 
 2. Postprocessor 链（按顺序）
 - `ContentFilterPostprocessor`

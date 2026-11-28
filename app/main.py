@@ -30,6 +30,7 @@ from app.core import (
     DocPipelineState,
     adoc_exists,
     get_doc_pipeline_state,
+    get_engine_rerank_degraded,
     run_grounding_query,
     get_collection_metrics,
     get_query_engine,
@@ -964,19 +965,26 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
         if retriever is None:
             raise HTTPException(status_code=500, detail="Retriever unavailable")
         query_bundle = QueryBundle(req.query)
-        async for attempt in AsyncRetrying(
-            reraise=True,
-            retry=retry_if_exception(_is_transient_query_error),
-            stop=stop_after_attempt(QUERY_MAX_RETRIES),
-            wait=wait_exponential_jitter(
-                initial=QUERY_RETRY_BACKOFF,
-                max=QUERY_RETRY_BACKOFF * 8,
-                jitter=QUERY_RETRY_BACKOFF,
-            ),
-            before_sleep=_log_query_retry,
-        ):
-            with attempt:
-                source_nodes = await retriever.aretrieve(query_bundle)
+        try:
+            async for attempt in AsyncRetrying(
+                reraise=True,
+                retry=retry_if_exception(_is_transient_query_error),
+                stop=stop_after_attempt(QUERY_MAX_RETRIES),
+                wait=wait_exponential_jitter(
+                    initial=QUERY_RETRY_BACKOFF,
+                    max=QUERY_RETRY_BACKOFF * 8,
+                    jitter=QUERY_RETRY_BACKOFF,
+                ),
+                before_sleep=_log_query_retry,
+            ):
+                with attempt:
+                    source_nodes = await retriever.aretrieve(query_bundle)
+        except Exception as exc:
+            # Retrieval-only failures must follow the same upstream contract as
+            # generation failures: 503 (+Retry-After when known) for transient
+            # trouble, 502 for permanent config faults - never a bare 500.
+            logger.warning("Upstream error during skip_generation retrieval: %s", exc)
+            raise _llm_upstream_http_exception(exc) from exc
         postprocessors = getattr(engine, "_node_postprocessors", []) or []
         for processor in postprocessors:
             try:
@@ -1016,16 +1024,19 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
     final_k = int(os.getenv("FINAL_TOP_K", "10"))
     result_nodes = source_nodes[:final_k]
 
-    rerank_degraded = any(
-        getattr(processor, "degraded", False)
-        for processor in (getattr(engine, "_node_postprocessors", []) or [])
-    )
+    rerank_degraded = get_engine_rerank_degraded(engine)
     result_payload: Dict = {
         "answer": response_answer,
         "sources": [_node_to_source(node).model_dump() for node in result_nodes],
         "rerank_degraded": rerank_degraded,
     }
-    CACHE[key] = result_payload
+    if rerank_degraded:
+        # A degraded result (rerank fell back to retrieval order) must not be
+        # cached: the entry would pin the degraded ranking until the TTL
+        # expires even after the rerank service recovers.
+        logger.info("Skipping query cache write for degraded result hash=%s", key)
+    else:
+        CACHE[key] = result_payload
     top_filenames = [item["filename"] for item in result_payload["sources"]]
     logger.info(
         "Chat response final_nodes=%d returned=%d top_files=%s answer_len=%d elapsed_ms=%d",
@@ -1098,7 +1109,7 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
     # For now, no cache for simplicity of the new feature.
     
     try:
-        response = await perform_hierarchical_search(
+        result = await perform_hierarchical_search(
             query=req.query,
             scope=req.scope,
             start_date=req.start_date,
@@ -1107,6 +1118,8 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
             filename_contains=req.filename_contains,
             keywords_any=req.keywords_any,
             keywords_all=req.keywords_all,
+            skip_rerank=req.skip_rerank,
+            skip_generation=req.skip_generation,
         )
     except LLMPoolExhaustedError as exc:
         logger.warning("LLM pool exhausted during LOD search: %s", exc)
@@ -1118,16 +1131,22 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
         logger.warning("LLM upstream error during LOD search: %s", exc)
         raise _llm_upstream_http_exception(exc) from exc
         
-    if not response:
+    if result is None:
         logger.info(
             "LOD Chat response final_nodes=0 returned=0 answer_len=%d elapsed_ms=%d",
             len("No relevant documents found in L1 search."),
             int((time.perf_counter() - started_at) * 1000),
         )
         return ChatResponse(answer="No relevant documents found in L1 search.", sources=[])
-        
-    source_nodes = getattr(response, "source_nodes", []) or []
-    response_answer = str(response)
+
+    if result.nodes is not None:
+        # Retrieval-only mode (skip_generation): same stitched-snippet fallback
+        # answer as /chat.
+        source_nodes = result.nodes
+        response_answer = _generate_answer_from_nodes(source_nodes)
+    else:
+        source_nodes = getattr(result.response, "source_nodes", []) or []
+        response_answer = str(result.response)
 
     final_k = int(os.getenv("FINAL_TOP_K", "10"))
     result_nodes = source_nodes[:final_k]
@@ -1135,12 +1154,8 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
     result_payload: Dict = {
         "answer": response_answer,
         "sources": [_node_to_source(node).model_dump() for node in result_nodes],
+        "rerank_degraded": result.rerank_degraded,
     }
-    # The L2 query engine (which owns the reranker and its `degraded` flag) is
-    # internal to perform_hierarchical_search and not exposed here, so the
-    # rerank fallback state is not surfaced for LOD yet. Set the field so
-    # ChatResponse stays consistent; wire it once the L2 engine is reachable.
-    result_payload["rerank_degraded"] = False
     logger.info(
         "LOD Chat response final_nodes=%d returned=%d answer_len=%d elapsed_ms=%d",
         len(source_nodes),
