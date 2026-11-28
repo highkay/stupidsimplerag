@@ -2,7 +2,12 @@ import datetime
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from llama_index.core.schema import TextNode, NodeWithScore
-from llama_index.core.vector_stores import FilterOperator
+from llama_index.core.vector_stores import (
+    FilterCondition,
+    FilterOperator,
+    MetadataFilter,
+    MetadataFilters,
+)
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app import core
@@ -225,37 +230,138 @@ def test_keyword_filter_matches_scope_tokens_and_strength_aliases():
     assert not KeywordFilterPostprocessor({"weak"}, set())._postprocess_nodes([medium_node])
 
 
-def test_get_query_engine_builds_keyword_prefilters():
-    """AR-02: keywords_any/keywords_all must become Qdrant pre-filters on
-    keyword_list so matching chunks are not dropped by top-k truncation."""
-
+def _build_keyword_filters(**kwargs):
     class FakeIndex:
         def __init__(self):
             self.kwargs = None
 
-        def as_query_engine(self, **kwargs):
-            self.kwargs = kwargs
+        def as_query_engine(self, **outer_kwargs):
+            self.kwargs = outer_kwargs
             return MagicMock()
 
     fake_index = FakeIndex()
     with patch("app.core._get_index", return_value=fake_index):
-        core.get_query_engine(
-            keywords_any=["NVDA", " GPU "],
-            keywords_all=["财报", "光模块"],
-        )
+        core.get_query_engine(**kwargs)
+    return fake_index.kwargs
 
-    filters = fake_index.kwargs["filters"]
+
+def _collect_keyword_values(items, operator):
+    values = set()
+    for item in items:
+        if isinstance(item, MetadataFilters):
+            values |= _collect_keyword_values(item.filters, operator)
+        elif item.key == "keyword_list" and item.operator == operator:
+            if isinstance(item.value, list):
+                values |= set(item.value)
+            else:
+                values.add(item.value)
+    return values
+
+
+def _keyword_prefilter_matches(items, stored_keyword_list):
+    """Evaluate the keyword_list conditions the way Qdrant does: MatchAny and
+    MatchValue match array elements, top-level clauses are ANDed, a Filter in
+    `must` matches when its `should` list has at least one hit."""
+    for item in items:
+        if isinstance(item, MetadataFilters):
+            if item.condition == FilterCondition.OR:
+                if not any(
+                    _keyword_prefilter_matches([sub], stored_keyword_list)
+                    for sub in item.filters
+                ):
+                    return False
+            elif not _keyword_prefilter_matches(item.filters, stored_keyword_list):
+                return False
+        elif item.key != "keyword_list":
+            continue
+        elif item.operator == FilterOperator.IN:
+            if not any(stored in item.value for stored in stored_keyword_list):
+                return False
+        elif item.operator == FilterOperator.EQ:
+            if item.value not in stored_keyword_list:
+                return False
+    return True
+
+
+def test_get_query_engine_builds_case_variant_keyword_prefilters():
+    """AR-02: keywords_any/keywords_all must become Qdrant pre-filters on
+    keyword_list so matching chunks are not dropped by top-k truncation.
+    keyword_list is stored verbatim (PPI/CPI/Codex) while the prefilter is an
+    exact match, so each query keyword carries every casing it can be stored in.
+    """
+
+    engine_kwargs = _build_keyword_filters(
+        keywords_any=["NVDA", " GPU "],
+        keywords_all=["财报", "PPI"],
+    )
+
+    filters = engine_kwargs["filters"]
     assert filters is not None
     items = filters.filters
     any_items = [
-        f for f in items if f.key == "keyword_list" and f.operator == FilterOperator.IN
+        f
+        for f in items
+        if isinstance(f, MetadataFilter)
+        and f.key == "keyword_list"
+        and f.operator == FilterOperator.IN
     ]
     assert len(any_items) == 1
-    assert set(any_items[0].value) == {"nvda", "gpu"}
-    all_items = [
-        f for f in items if f.key == "keyword_list" and f.operator == FilterOperator.EQ
-    ]
-    assert {f.value for f in all_items} == {"光模块", "财报"}
+    assert set(any_items[0].value) == {
+        "NVDA",
+        "nvda",
+        "Nvda",
+        "GPU",
+        "gpu",
+        "Gpu",
+    }
+
+    assert _collect_keyword_values(items, FilterOperator.EQ) == {
+        "财报",
+        "PPI",
+        "ppi",
+        "Ppi",
+    }
+    variant_groups = [item for item in items if isinstance(item, MetadataFilters)]
+    assert len(variant_groups) == 1
+    assert variant_groups[0].condition == FilterCondition.OR
+    assert {f.value for f in variant_groups[0].filters} == {"PPI", "ppi", "Ppi"}
+
+    # The post-filter keeps its lowercased contract.
+    keyword_postprocessor = next(
+        p for p in engine_kwargs["node_postprocessors"] if isinstance(p, KeywordFilterPostprocessor)
+    )
+    assert keyword_postprocessor._any_set == {"nvda", "gpu"}
+    assert keyword_postprocessor._all_set == {"财报", "ppi"}
+
+
+def test_get_query_engine_keyword_prefilter_matches_stored_original_casing():
+    """Production case: keyword_list stores "PPI" but queries arrive lowercase.
+    The prefilter must match the stored original casing."""
+
+    engine_kwargs = _build_keyword_filters(keywords_any=["ppi"])
+    items = engine_kwargs["filters"].filters
+    any_item = next(f for f in items if f.operator == FilterOperator.IN)
+    assert "PPI" in any_item.value
+    assert "ppi" in any_item.value
+    assert _keyword_prefilter_matches(items, ["PPI", "CPI", "社融"])
+    codex_items = _build_keyword_filters(keywords_any=["codex"])["filters"].filters
+    assert _keyword_prefilter_matches(codex_items, ["Codex"])
+
+    # keywords_all keeps AND semantics per keyword while allowing any casing.
+    items = _build_keyword_filters(keywords_all=["ppi", "cpi"])["filters"].filters
+    assert _keyword_prefilter_matches(items, ["PPI", "CPI"])
+    assert _keyword_prefilter_matches(items, ["PPI", "cpi"])
+    assert not _keyword_prefilter_matches(items, ["PPI"])
+
+    # Keywords without case-sensitive characters dedupe to a single clause.
+    items = _build_keyword_filters(keywords_all=["财报"])["filters"].filters
+    assert len(items) == 1
+    assert items[0].operator == FilterOperator.EQ
+    assert items[0].value == "财报"
+
+    # An unrelated keyword still does not match.
+    items = _build_keyword_filters(keywords_any=["gpu"])["filters"].filters
+    assert not _keyword_prefilter_matches(items, ["收益率曲线", "PPI"])
 
 
 def test_get_query_engine_omits_keyword_prefilter_when_empty():

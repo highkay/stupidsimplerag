@@ -17,6 +17,7 @@ from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, TextNode
 from llama_index.core.vector_stores import (
+    FilterCondition,
     FilterOperator,
     MetadataFilter,
     MetadataFilters,
@@ -1392,6 +1393,34 @@ def _date_str_to_int(value: Optional[str]) -> Optional[int]:
     return int(digits[:8])
 
 
+def _keyword_casing_variants(keywords: Optional[List[str]]) -> dict[str, List[str]]:
+    """Group query keywords by case-folded form and expand each into the
+    casings it can plausibly be stored in.
+
+    keyword_list is written verbatim at ingest time (PPI, CPI, Codex) and the
+    Qdrant prefilter is an exact match, so the casing of a single query value
+    cannot cover the stored one. Emitting as-is / lower / upper / capitalized
+    keeps the prefilter a superset of case-insensitive matches without touching
+    the ingest side or adding a text index; keywords without case-sensitive
+    characters collapse to one value.
+    """
+    grouped: dict[str, List[str]] = {}
+    for raw in keywords or []:
+        keyword = (raw or "").strip()
+        if not keyword:
+            continue
+        variants = grouped.setdefault(keyword.lower(), [])
+        for variant in (
+            keyword,
+            keyword.lower(),
+            keyword.upper(),
+            keyword.capitalize(),
+        ):
+            if variant not in variants:
+                variants.append(variant)
+    return grouped
+
+
 def get_query_engine(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -1406,31 +1435,52 @@ def get_query_engine(
     scopes_in: Optional[List[str]] = None,
 ):
     filters: Optional[MetadataFilters] = None
-    filter_items: List[MetadataFilter] = []
+    filter_items: List[MetadataFilter | MetadataFilters] = []
     any_set = {kw.strip().lower() for kw in (keywords_any or []) if kw and kw.strip()}
     all_set = {kw.strip().lower() for kw in (keywords_all or []) if kw and kw.strip()}
-    if any_set:
+    any_variants = _keyword_casing_variants(keywords_any)
+    all_variants = _keyword_casing_variants(keywords_all)
+    if any_variants:
         # AR-02: pre-filter keyword_list in Qdrant so chunks matching a keyword
         # are not dropped by similarity_top_k truncation before the post-filter
         # ever sees them. FilterOperator.IN maps to Qdrant MatchAny
         # (llama-index qdrant adapter 0.9.0); MatchAny on a keyword ARRAY field
         # matches a point when any array element equals any listed value.
+        # Stored keywords keep their ingest casing, so every plausible casing
+        # of each query keyword is listed.
         filter_items.append(
             MetadataFilter(
-                key="keyword_list", value=list(any_set), operator=FilterOperator.IN
+                key="keyword_list",
+                value=sorted(
+                    {variant for variants in any_variants.values() for variant in variants}
+                ),
+                operator=FilterOperator.IN,
             )
         )
-    for kw in sorted(all_set):
-        # keywords_all: one EQ clause per keyword; all clauses are combined with
-        # AND. EQ maps to MatchValue, and Qdrant matches a point when any element
-        # of the array equals the value, so one clause per keyword enforces
-        # "contains every keyword". Limitation: keyword matching here is exact
-        # and case-sensitive (values are lowercased on both sides only in the
-        # post-filter), so KeywordFilterPostprocessor remains in the chain as a
-        # safety net for alias/case/scope/filename token matches.
+    for folded in sorted(all_variants):
+        variants = sorted(all_variants[folded])
+        if len(variants) == 1:
+            filter_items.append(
+                MetadataFilter(
+                    key="keyword_list", value=variants[0], operator=FilterOperator.EQ
+                )
+            )
+            continue
+        # keywords_all: EQ maps to MatchValue, which can carry only one value,
+        # so each casing gets its own clause. The clauses of one keyword are
+        # ORed in a nested filter (Qdrant matches a Filter in `must` when at
+        # least one of its `should` clauses hits) and the nested filters stay
+        # ANDed with everything else, i.e. every keyword must match in at
+        # least one casing.
         filter_items.append(
-            MetadataFilter(
-                key="keyword_list", value=kw, operator=FilterOperator.EQ
+            MetadataFilters(
+                condition=FilterCondition.OR,
+                filters=[
+                    MetadataFilter(
+                        key="keyword_list", value=variant, operator=FilterOperator.EQ
+                    )
+                    for variant in variants
+                ],
             )
         )
     start_num = _date_str_to_int(start_date)
