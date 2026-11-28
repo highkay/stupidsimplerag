@@ -64,11 +64,8 @@ RELATION_KEYWORDS = (
     "竞争",
     "替代",
     "受益",
-    "订单",
-    "客户",
     "供应链",
     "产能",
-    "风险",
     "份额",
     "进入",
     "导入",
@@ -2324,11 +2321,66 @@ def _supports_generated_stock_alias_match(
     block: _GroundingBlock,
     text: str,
 ) -> bool:
+    """Generated short aliases (e.g. 宁波 from 宁波银行) need context words.
+
+    The gate is deliberately symmetric across body and appendix blocks: a bare
+    short name in a stock list is not enough evidence on its own.
+    """
     if (candidate.candidate_type or "").lower() != "stock":
         return False
-    if block.section_type in {"appendix_list", "appendix_table"}:
-        return True
     return any(keyword in text for keyword in GENERATED_STOCK_ALIAS_CONTEXT_KEYWORDS)
+
+
+_HEADING_LINE_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
+
+
+def _first_heading_block_indexes(blocks: List[_GroundingBlock]) -> set[int]:
+    """Indexes of blocks that are the first block of their chunk and a heading."""
+    first_indexes: set[int] = set()
+    seen_chunks: set[int] = set()
+    for block in blocks:
+        if block.chunk_index in seen_chunks:
+            continue
+        seen_chunks.add(block.chunk_index)
+        first_line = block.text.splitlines()[0] if block.text else ""
+        if _HEADING_LINE_RE.match(first_line):
+            first_indexes.add(block.block_index)
+    return first_indexes
+
+
+def _is_title_weighted_block(
+    block: _GroundingBlock,
+    first_heading_indexes: set[int],
+) -> bool:
+    """Title reachability: headings and blocks with a heading path rank as title.
+
+    _chunk_to_blocks() is called with allow_title=False, so a literal "title"
+    section_type is rare. A block that carries its chunk's first heading, or a
+    stored heading_path, is title-level evidence and must use the title weight.
+    """
+    if block.section_type == "title":
+        return True
+    if block.heading_path:
+        return True
+    return block.block_index in first_heading_indexes
+
+
+def _effective_grounding_section_type(block: _GroundingBlock) -> str:
+    """Zone used for tier decisions, with tier-level rescue for stale labels.
+
+    _chunk_to_blocks() trusts stored payload labels (todo 5). Old converted
+    documents can carry an appendix_list label on prose cover pages. For tier
+    decisions only, re-read the block content so a main issuer on a mislabeled
+    cover is not downgraded to list_only. The stored label is never rewritten.
+    """
+    if block.section_type in {"title", "body", "qa"}:
+        return block.section_type
+    content_type, _, _ = classify_document_block(
+        block.text, heading_path=block.heading_path
+    )
+    if content_type in {"title", "body", "qa"}:
+        return "body" if content_type == "title" else content_type
+    return block.section_type
 
 
 def _section_weight(section_type: str) -> int:
@@ -2347,7 +2399,8 @@ async def _rank_grounding_blocks(
     candidate_blocks: List[dict],
     *,
     skip_rerank: bool,
-) -> List[dict]:
+) -> tuple[List[dict], bool]:
+    """Rank candidate evidence; returns (ranked, rerank_degraded)."""
     ranked = sorted(
         candidate_blocks,
         key=lambda item: (
@@ -2358,7 +2411,7 @@ async def _rank_grounding_blocks(
         reverse=True,
     )
     if skip_rerank or len(ranked) <= 1:
-        return ranked
+        return ranked, False
 
     top_n = min(8, len(ranked))
     nodes = [
@@ -2382,8 +2435,9 @@ async def _rank_grounding_blocks(
         reranked_nodes = await reranker.apostprocess_nodes(nodes, QueryBundle(query))
     except Exception as exc:  # pragma: no cover - defensive fallback
         logger.warning("Grounding rerank failed for candidate=%s: %s", _candidate_name(candidate), exc)
-        return ranked
+        return ranked, True
 
+    degraded = bool(getattr(reranker, "degraded", False))
     score_map = {node.node.get_content(): float(node.score or 0.0) for node in reranked_nodes}
     reranked_texts = {node.node.get_content() for node in reranked_nodes}
     reranked_subset = [item for item in ranked if item["block"].text in reranked_texts]
@@ -2395,7 +2449,7 @@ async def _rank_grounding_blocks(
     position = {node.node.get_content(): idx for idx, node in enumerate(reranked_nodes)}
     reranked_subset.sort(key=lambda item: position[item["block"].text])
     ranked = reranked_subset + unreranked
-    return ranked
+    return ranked, degraded
 
 
 def _compact_text(text: str, limit: int = 220) -> str:
@@ -2432,13 +2486,16 @@ async def _ground_single_candidate(
     candidate_name = _candidate_name(candidate)
     variants = _candidate_variants(candidate)
     generated_variants = _candidate_generated_variants(candidate)
+    marks = _first_heading_block_indexes(blocks)
     candidate_blocks: List[dict] = []
     body_hit_count = 0
     qa_hit_count = 0
     list_hit_count = 0
     title_hit_count = 0
+    explicit_non_list_hits = 0
     relation_hits = 0
     used_generated_variant = False
+    seen_mentions: set[str] = set()
 
     for block in blocks:
         text = block.text
@@ -2455,31 +2512,42 @@ async def _ground_single_candidate(
         if not matched_variants and not matched_generated_variants:
             continue
 
+        # body_hit_count counts distinct mentions: repeated block text across
+        # overlapping/labeled chunks is one mention, not one per chunk.
+        mention_key = re.sub(r"\s+", "", text)
+        if mention_key in seen_mentions:
+            continue
+        seen_mentions.add(mention_key)
+
         keyword_hits = _relation_keyword_hits(text)
-        if block.section_type in {"title", "body"}:
-            if block.section_type == "title":
+        effective_section_type = _effective_grounding_section_type(block)
+        title_weighted = _is_title_weighted_block(block, marks)
+        is_generated_only = bool(matched_generated_variants) and not matched_variants
+        if effective_section_type in {"title", "body"}:
+            if title_weighted:
                 title_hit_count += 1
             else:
                 body_hit_count += 1
-        elif block.section_type == "qa":
+        elif effective_section_type == "qa":
             qa_hit_count += 1
-        elif block.section_type in {"appendix_list", "appendix_table"}:
+        else:
             list_hit_count += 1
-        relation_hits += keyword_hits
-        used_generated_variant = used_generated_variant or bool(
-            matched_generated_variants and not matched_variants
-        )
+        if matched_variants and effective_section_type in {"title", "body", "qa"}:
+            explicit_non_list_hits += 1
+        if effective_section_type in {"title", "body", "qa"}:
+            relation_hits += keyword_hits
+        used_generated_variant = used_generated_variant or is_generated_only
 
+        weight_type = "title" if title_weighted else effective_section_type
         candidate_blocks.append(
             {
                 "block": block,
+                "effective_section_type": effective_section_type,
                 "matched_variants": matched_variants or matched_generated_variants,
-                "is_alias_hit": bool(matched_variants or matched_generated_variants),
-                "used_generated_variant": bool(
-                    matched_generated_variants and not matched_variants
-                ),
+                "is_alias_hit": is_generated_only,
+                "used_generated_variant": is_generated_only,
                 "base_score": (
-                    _section_weight(block.section_type) * 100
+                    _section_weight(weight_type) * 100
                     + min(keyword_hits, 5) * 10
                     + min(len(matched_variants or matched_generated_variants), 3) * 5
                 ),
@@ -2501,42 +2569,56 @@ async def _ground_single_candidate(
             ),
         )
 
-    has_non_list = any(item["block"].section_type in {"title", "body", "qa"} for item in candidate_blocks)
+    # Body override: any explicit hit in a title/body/qa block rules out
+    # list_only, even when other hits sit in appendix blocks. This also
+    # rescues stale appendix labels via the content check in
+    # _effective_grounding_section_type.
+    has_non_list = any(
+        item["effective_section_type"] in {"title", "body", "qa"}
+        for item in candidate_blocks
+    )
     if has_non_list:
-        tier = "body_grounded" if (title_hit_count or body_hit_count >= 2 or relation_hits > 0) else "relation_grounded"
+        if explicit_non_list_hits >= 2 or relation_hits > 0:
+            tier = "body_grounded"
+        else:
+            tier = "relation_grounded"
         if used_generated_variant and tier == "body_grounded":
             tier = "relation_grounded"
-        source_candidates = [
-            item for item in candidate_blocks if item["block"].section_type in {"title", "body", "qa"}
-        ]
+        # Excerpts mix both zones; effective weights put the top body hit first.
+        source_candidates = list(candidate_blocks)
         if used_generated_variant:
             source_reason = "正文未写全称，但以股票简称/短称出现，且上下文支持该候选的关系型提及。"
         else:
-            source_reason = (
-                "正文存在显式提及，并伴随竞争、供应链、订单或风险等关系论述。"
-                if tier == "body_grounded"
-                else "正文存在显式提及，但论述更偏关系映射或轻度展开。"
-            )
+            if tier == "body_grounded":
+                source_reason = (
+                    "正文存在显式提及，并伴随竞争、供应链或产能等关系论述。"
+                    if relation_hits > 0
+                    else "正文多个位置明确提及该资产，论据集中且可核验。"
+                )
+            else:
+                source_reason = "正文存在显式提及，但论述更偏关系映射或轻度展开。"
     else:
         tier = "list_only"
-        source_candidates = [
-            item for item in candidate_blocks if item["block"].section_type in {"appendix_list", "appendix_table"}
-        ]
+        source_candidates = list(candidate_blocks)
         source_reason = "仅在文末名单或附录中出现，正文未找到直接论据。"
 
-    ranked = await _rank_grounding_blocks(candidate, source_candidates, skip_rerank=skip_rerank)
+    ranked, rerank_degraded = await _rank_grounding_blocks(
+        candidate, source_candidates, skip_rerank=skip_rerank
+    )
     top_excerpts = ranked[:max_excerpts]
-    source_zone = top_excerpts[0]["block"].section_type if top_excerpts else "not_found"
+    source_zone = (
+        top_excerpts[0]["effective_section_type"] if top_excerpts else "not_found"
+    )
     excerpts = [
         GroundingExcerpt(
-            section_type=item["block"].section_type,
+            section_type=item["effective_section_type"],
             score=round(float(item.get("final_score", item["base_score"])), 4),
             text=_compact_text(item["block"].text, limit=320),
             is_alias_hit=bool(item["is_alias_hit"]),
         )
         for item in top_excerpts
     ]
-    return GroundingResult(
+    result = GroundingResult(
         identifier=candidate.identifier,
         name=candidate_name,
         relevance_tier=tier,
@@ -2548,6 +2630,8 @@ async def _ground_single_candidate(
         candidate_brief=_build_candidate_brief(candidate_name, tier, doc_summary, source_reason),
         excerpts=excerpts,
     )
+    result._rerank_degraded = rerank_degraded
+    return result
 
 
 async def run_grounding_query(
@@ -2580,7 +2664,15 @@ async def run_grounding_query(
     candidate_results = await asyncio.gather(
         *(_ground_limited(candidate) for candidate in request.candidates)
     )
-    return GroundingResponse(document=document, candidate_results=candidate_results)
+    rerank_degraded = any(
+        bool(getattr(result, "_rerank_degraded", False))
+        for result in candidate_results
+    )
+    return GroundingResponse(
+        document=document,
+        candidate_results=candidate_results,
+        rerank_degraded=rerank_degraded,
+    )
 
 
 async def shutdown_resources() -> None:

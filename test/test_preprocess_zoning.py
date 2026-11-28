@@ -94,6 +94,21 @@ def test_dot_bullet_lines_classify_as_appendix_list():
     assert classify_document_block(DOT_BULLETS)[0] == "appendix_list"
 
 
+def test_unspaced_dot_bullet_lines_classify_as_body():
+    """Production previews show both "●回购..." (no space after ●) and
+    "● 回购..." shapes. The unspaced shape is a known heuristic gap and must
+    stay body so the body-override can still see issuer content."""
+    spaced = (
+        "● 回购股份资金来源：本次回购的资金来源为公司自有资金\n"
+        "● 回购股份用途：维护公司价值及股东权益\n"
+        "● 回购股份价格：本次回购股票价格上限为4.60 元/股"
+    )
+    unspaced = spaced.replace("● ", "●")
+
+    assert classify_document_block(spaced)[0] == "appendix_list"
+    assert classify_document_block(unspaced)[0] == "body"
+
+
 def test_appendix_hint_only_affects_blocks_after_hint_line():
     blocks = split_document_blocks(
         COVER_PAGE + "\n\n相关标的\n立讯精密、仕佳光子、天孚通信"

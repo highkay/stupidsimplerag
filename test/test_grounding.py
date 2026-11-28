@@ -209,14 +209,46 @@ async def test_grounding_does_not_use_generated_stock_short_name_without_context
 
 
 @pytest.mark.asyncio
-async def test_grounding_trusts_stored_appendix_label_for_labeled_chunk():
+async def test_grounding_list_only_true_appendix_keeps_list_tier():
+    """A genuine stock list (names only, no prose) must stay list_only."""
+    point = _make_point(
+        filename="true_list.md",
+        content="## 相关标的\n- 仕佳光子\n- 天孚通信\n- 剑桥科技",
+        doc_hash="true-list-doc",
+        scope=None,
+        summary="文末附带相关标的名单。",
+    )
+
+    with patch("app.core._scroll_points_by_filter", new=AsyncMock(return_value=[point])):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "true-list-doc"},
+                    "candidates": [{"name": "仕佳光子", "candidate_type": "stock"}],
+                    "skip_rerank": True,
+                }
+            )
+        )
+
+    result = response.candidate_results[0]
+    assert result.relevance_tier == "list_only"
+    assert result.source_zone == "appendix_list"
+    assert result.excerpts[0].section_type == "appendix_list"
+    assert result.body_hit_count == 0
+    assert result.list_hit_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_grounding_body_override_rescues_stale_appendix_label():
     content = """<<<< FILE_START: 276654 >>>>
 ---
 ## 附件内容（自动转换）
 证券代码：600636
 证券简称：*ST 国化
+
 国新文化控股股份有限公司
 关于以集中竞价交易方式回购股份的回购报告书
+
 特别风险提示：
 1、因回购比例有限，可能短期内即达到回购上限：国新文化控股股份有限公司本次回购比例不低于公司股本5%（含）且不超过10%（含）。
 2、存在因股票价格持续超出回购价格上限而导致本次回购计划无法顺利实施的风险。
@@ -249,21 +281,26 @@ async def test_grounding_trusts_stored_appendix_label_for_labeled_chunk():
         )
 
     result = response.candidate_results[0]
-    # The ingest label is trusted at the block level. Tier-level protection for
-    # stale labels is handled by the body-override rule (plan todo 6).
-    assert result.relevance_tier == "list_only"
-    assert result.source_zone == "appendix_list"
-    assert result.excerpts[0].section_type == "appendix_list"
+    # Stale ingest label says appendix_list, but the chunk content is a
+    # body-level issuer cover page. The tier-level override must rescue it
+    # while the block-level label trust stays in _chunk_to_blocks.
+    assert result.relevance_tier == "body_grounded"
+    assert result.source_zone == "body"
+    assert result.body_hit_count >= 2
+    assert result.excerpts
+    assert all(excerpt.section_type == "body" for excerpt in result.excerpts)
 
 
 @pytest.mark.asyncio
 async def test_grounding_keeps_same_tier_across_pdf_line_break_variants():
     compact = """## 附件内容（自动转换）
 国新文化控股股份有限公司关于第十一届董事会第十二次会议决议公告
+
 国新文化控股股份有限公司董事会审议通过回购股份议案，并提示股价交易风险与实施风险。"""
     broken = """## 附件内容（自动转换）
 国新文化控股股份有限公司
 关于第十一届董事会第十二次会议决议公告
+
 国新文化控股股份有限公司
 董事会审议通过回购股份议案，
 并提示股价交易风险与实施风险。"""
@@ -343,6 +380,276 @@ async def test_grounding_rejects_too_many_candidates(monkeypatch):
 
     with pytest.raises(ValueError, match="too many candidates; max is 2"):
         await run_grounding_query(request)
+
+
+@pytest.mark.asyncio
+async def test_grounding_body_hit_count_dedupes_repeated_mentions():
+    """The same mention duplicated across chunks counts once, not once per
+    labeled block. A single distinct mention stays relation_grounded."""
+    body_point = _make_point(
+        filename="duplicate_mention.md",
+        content="立讯精密发布公告。",
+        doc_hash="duplicate-doc",
+        scope=None,
+        summary="立讯精密公告。",
+        metadata_overrides={"section_type": "body", "chunk_index": 0, "block_index": 0},
+    )
+    title_point = _make_point(
+        filename="duplicate_mention.md",
+        content="立讯精密发布公告。",
+        doc_hash="duplicate-doc",
+        scope=None,
+        summary="立讯精密公告。",
+        metadata_overrides={"section_type": "title", "chunk_index": 1, "block_index": 1},
+    )
+
+    with patch(
+        "app.core._scroll_points_by_filter",
+        new=AsyncMock(return_value=[body_point, title_point]),
+    ):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "duplicate-doc"},
+                    "candidates": [{"name": "立讯精密", "candidate_type": "stock"}],
+                    "skip_rerank": True,
+                }
+            )
+        )
+
+    result = response.candidate_results[0]
+    assert result.body_hit_count == 1
+    assert result.relevance_tier == "relation_grounded"
+
+
+@pytest.mark.asyncio
+async def test_grounding_heading_block_gets_title_weight_in_excerpt_ranking():
+    plain = _make_point(
+        filename="weighted.md",
+        content="国新文化发布回购公告。",
+        doc_hash="weighted-doc",
+        scope=None,
+        summary="国新文化回购。",
+        metadata_overrides={"section_type": "body", "chunk_index": 0, "block_index": 0},
+    )
+    heading = _make_point(
+        filename="weighted.md",
+        content="# 回购方案\n国新文化发布回购公告。",
+        doc_hash="weighted-doc",
+        scope=None,
+        summary="国新文化回购。",
+        metadata_overrides={
+            "section_type": "body",
+            "heading_path": "回购方案",
+            "chunk_index": 1,
+            "block_index": 1,
+        },
+    )
+
+    with patch(
+        "app.core._scroll_points_by_filter", new=AsyncMock(return_value=[plain, heading])
+    ):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "weighted-doc"},
+                    "candidates": [{"name": "国新文化", "candidate_type": "stock"}],
+                    "skip_rerank": True,
+                }
+            )
+        )
+
+    result = response.candidate_results[0]
+    assert "回购方案" in result.excerpts[0].text
+    assert result.body_hit_count == 2
+
+
+@pytest.mark.asyncio
+async def test_grounding_is_alias_hit_only_for_generated_short_aliases():
+    explicit = _make_point(
+        filename="explicit_alias.md",
+        content="国化发布回购公告。",
+        doc_hash="explicit-alias-doc",
+        scope=None,
+        summary="国化回购。",
+    )
+    generated = _make_point(
+        filename="generated_alias.md",
+        content="重点推荐宁波区域银行配置机会。",
+        doc_hash="generated-alias-doc",
+        scope=None,
+        summary="区域银行配置。",
+    )
+
+    with patch(
+        "app.core._scroll_points_by_filter",
+        new=AsyncMock(side_effect=[[explicit], [generated]]),
+    ):
+        explicit_response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "explicit-alias-doc"},
+                    "candidates": [
+                        {"name": "国新文化", "aliases": ["国化"], "candidate_type": "stock"}
+                    ],
+                    "skip_rerank": True,
+                }
+            )
+        )
+        generated_response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "generated-alias-doc"},
+                    "candidates": [{"name": "宁波银行", "candidate_type": "stock"}],
+                    "skip_rerank": True,
+                }
+            )
+        )
+
+    assert explicit_response.candidate_results[0].excerpts[0].is_alias_hit is False
+    assert generated_response.candidate_results[0].excerpts[0].is_alias_hit is True
+    assert generated_response.candidate_results[0].relevance_tier == "relation_grounded"
+
+
+@pytest.mark.asyncio
+async def test_grounding_generic_business_words_do_not_upgrade_tier():
+    """风险/客户/订单 are too common to prove a relation; after pruning they
+    must not turn a single explicit body mention into body_grounded."""
+    point = _make_point(
+        filename="generic_words.md",
+        content="立讯精密公告提示客户订单与风险情况。",
+        doc_hash="generic-doc",
+        scope=None,
+        summary="立讯精密公告。",
+    )
+
+    with patch("app.core._scroll_points_by_filter", new=AsyncMock(return_value=[point])):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "generic-doc"},
+                    "candidates": [{"name": "立讯精密", "candidate_type": "stock"}],
+                    "skip_rerank": True,
+                }
+            )
+        )
+
+    result = response.candidate_results[0]
+    assert result.relevance_tier == "relation_grounded"
+    assert "风险" not in core_mod.RELATION_KEYWORDS
+    assert "客户" not in core_mod.RELATION_KEYWORDS
+    assert "订单" not in core_mod.RELATION_KEYWORDS
+
+
+@pytest.mark.asyncio
+async def test_grounding_generated_alias_requires_context_in_appendix():
+    point = _make_point(
+        filename="appendix_short_names.md",
+        content="## 相关标的\n宁波、北京、上海",
+        doc_hash="appendix-short-doc",
+        scope=None,
+        summary="区域银行名单。",
+    )
+
+    with patch("app.core._scroll_points_by_filter", new=AsyncMock(return_value=[point])):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "appendix-short-doc"},
+                    "candidates": [{"name": "宁波银行", "candidate_type": "stock"}],
+                    "skip_rerank": True,
+                }
+            )
+        )
+
+    result = response.candidate_results[0]
+    assert result.relevance_tier == "not_found"
+    assert result.source_zone == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_grounding_rerank_degraded_surfaces_on_response(monkeypatch):
+    point = _make_point(
+        filename="degraded.md",
+        content="国新文化发布回购公告，提示竞争与供应链变化。\n\n国新文化董事会审议通过回购议案。",
+        doc_hash="degraded-doc",
+        scope=None,
+        summary="国新文化回购。",
+    )
+
+    class FailingReranker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        @property
+        def degraded(self):
+            return False
+
+        async def apostprocess_nodes(self, nodes, query_bundle):
+            raise RuntimeError("rerank gateway down")
+
+    monkeypatch.setattr(core_mod, "APIReranker", FailingReranker)
+    with patch("app.core._scroll_points_by_filter", new=AsyncMock(return_value=[point])):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "degraded-doc"},
+                    "candidates": [{"name": "国新文化", "candidate_type": "stock"}],
+                    "skip_rerank": False,
+                }
+            )
+        )
+
+    assert response.rerank_degraded is True
+    assert response.candidate_results[0].relevance_tier == "body_grounded"
+
+
+@pytest.mark.asyncio
+async def test_grounding_rerank_success_keeps_degraded_false(monkeypatch):
+    point = _make_point(
+        filename="rerank_ok.md",
+        content="国新文化发布回购公告，提示竞争与供应链变化。\n\n国新文化董事会审议通过回购议案。",
+        doc_hash="rerank-ok-doc",
+        scope=None,
+        summary="国新文化回购。",
+    )
+
+    class WorkingReranker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        @property
+        def degraded(self):
+            return False
+
+        async def apostprocess_nodes(self, nodes, query_bundle):
+            return list(nodes)
+
+    monkeypatch.setattr(core_mod, "APIReranker", WorkingReranker)
+    with patch("app.core._scroll_points_by_filter", new=AsyncMock(return_value=[point])):
+        response = await run_grounding_query(
+            GroundingRequest.model_validate(
+                {
+                    "document": {"doc_hash": "rerank-ok-doc"},
+                    "candidates": [{"name": "国新文化", "candidate_type": "stock"}],
+                    "skip_rerank": False,
+                }
+            )
+        )
+
+    assert response.rerank_degraded is False
+    assert response.candidate_results[0].relevance_tier == "body_grounded"
+
+
+def test_grounding_response_rerank_degraded_defaults_false():
+    from app.models import GroundingDocumentInfo, GroundingResponse
+
+    response = GroundingResponse(
+        document=GroundingDocumentInfo(filename="x.md"), candidate_results=[]
+    )
+
+    assert response.rerank_degraded is False
+    assert response.model_dump()["rerank_degraded"] is False
 
 
 @pytest.mark.asyncio

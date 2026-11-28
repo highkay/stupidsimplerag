@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 class ChatRequest(BaseModel):
@@ -188,6 +188,7 @@ class GroundingResult(BaseModel):
     list_hit_count: int = 0
     candidate_brief: str
     excerpts: List[GroundingExcerpt] = Field(default_factory=list)
+    _rerank_degraded: bool = PrivateAttr(default=False)
 
 
 class GroundingDocumentInfo(BaseModel):
@@ -202,3 +203,8 @@ class GroundingDocumentInfo(BaseModel):
 class GroundingResponse(BaseModel):
     document: GroundingDocumentInfo
     candidate_results: List[GroundingResult] = Field(default_factory=list)
+    rerank_degraded: bool = Field(
+        False,
+        description="True when a grounding rerank call degraded and evidence "
+        "ranking fell back to deterministic order",
+    )
