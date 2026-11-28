@@ -13,7 +13,12 @@ from llama_index.core.vector_stores import (
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app import core
-from app.core import KeywordFilterPostprocessor, _ensure_hybrid_collection, perform_hierarchical_search
+from app.core import (
+    KeywordFilterPostprocessor,
+    LODSearchResult,
+    _ensure_hybrid_collection,
+    perform_hierarchical_search,
+)
 from app.ingest import DocumentAnalysisError, compute_doc_hash, process_file
 from app.main import IngestOutcome, _parse_epoch_date
 from app.models import LLMAnalysis
@@ -75,8 +80,8 @@ def test_chat_with_scope(mock_deps, client):
 def test_chat_lod_endpoint(client):
     # Mock specifically for LOD endpoint which uses perform_hierarchical_search
     with patch("app.main.perform_hierarchical_search", new_callable=AsyncMock) as mock_hier:
-        mock_hier.return_value = MagicMock(
-            source_nodes=[], __str__=lambda x: "LOD Answer"
+        mock_hier.return_value = LODSearchResult(
+            response=MagicMock(source_nodes=[], __str__=lambda x: "LOD Answer")
         )
         response = client.post(
             "/chat/lod",
@@ -187,7 +192,7 @@ def test_chat_lod_source_includes_scope(client):
 
     with patch(
         "app.main.perform_hierarchical_search",
-        new=AsyncMock(return_value=FakeResponse()),
+        new=AsyncMock(return_value=LODSearchResult(response=FakeResponse())),
     ):
         response = client.post("/chat/lod", json={"query": "lod scope?"})
     assert response.status_code == 200
@@ -456,7 +461,7 @@ async def test_lod_l2_keeps_original_filters():
     assert l2_kwargs["start_date"] == "2026-01-01"
     assert l2_kwargs["end_date"] == "2026-12-31"
     assert l2_kwargs["filename_contains"] == "same"
-    assert l2_kwargs["filenames_in"] == ["same.md"]
+    assert l2_kwargs["doc_identities"] == [("same.md", "scope-a")]
     assert l2_kwargs["scope"] == "scope-a"
     assert l2_kwargs["keywords_any"] == ["moderate"]
     assert l2_kwargs["keywords_all"] == ["k1"]
@@ -487,8 +492,7 @@ async def test_lod_l2_uses_scoped_doc_identity_without_scope_filter():
         await perform_hierarchical_search(query="test", top_docs=1)
 
     l2_kwargs = mock_get.call_args_list[1].kwargs
-    assert l2_kwargs["filenames_in"] == ["same.md"]
-    assert l2_kwargs["scopes_in"] == ["scope-a"]
+    assert l2_kwargs["doc_identities"] == [("same.md", "scope-a")]
 
 
 def test_ingest_scope_dedup_is_scoped(client):
@@ -585,9 +589,12 @@ def test_force_update_analysis_failure_does_not_delete_existing_doc(client):
         "app.main.insert_nodes",
         new=AsyncMock(return_value=None),
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename",
+        "app.main.delete_nodes_by_doc_hashes",
         new=AsyncMock(return_value=True),
-    ) as mock_delete:
+    ) as mock_delete, patch(
+        "app.main.delete_nodes_from_chunk_index",
+        new=AsyncMock(return_value=True),
+    ) as mock_tail_prune:
         response = client.post(
             "/ingest/text",
             json={
@@ -600,6 +607,7 @@ def test_force_update_analysis_failure_does_not_delete_existing_doc(client):
     assert response.status_code == 503
     mock_insert.assert_not_awaited()
     mock_delete.assert_not_awaited()
+    mock_tail_prune.assert_not_awaited()
 
 
 def test_force_update_prunes_old_doc_after_successful_insert(client):
@@ -615,12 +623,20 @@ def test_force_update_prunes_old_doc_after_successful_insert(client):
             },
         )
     ]
+    state = core.DocPipelineState(
+        doc_hashes={"older-doc-hash"},
+        chunk_indices={0, 1, 2},
+        pipeline_versions={1},
+        chunks_by_hash={"older-doc-hash": {0, 1, 2}},
+    )
 
-    with patch("app.main.process_file", new=AsyncMock(return_value=nodes)), patch(
+    with patch(
+        "app.main.get_doc_pipeline_state", new=AsyncMock(return_value=state)
+    ), patch("app.main.process_file", new=AsyncMock(return_value=nodes)), patch(
         "app.main.insert_nodes",
         new=AsyncMock(return_value=None),
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename",
+        "app.main.delete_nodes_by_doc_hashes",
         new=AsyncMock(return_value=True),
     ) as mock_delete:
         response = client.post(
@@ -635,7 +651,7 @@ def test_force_update_prunes_old_doc_after_successful_insert(client):
     assert response.status_code == 200
     mock_insert.assert_awaited_once_with(nodes)
     mock_delete.assert_awaited_once_with(
-        "same.md", scope=None, exclude_doc_hash=expected_hash
+        "same.md", ["older-doc-hash"], scope=None
     )
 
 

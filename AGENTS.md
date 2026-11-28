@@ -49,7 +49,7 @@
   - `APIReranker`（双协议 + 重试 + 同步/异步）：仅网络错误与 429/5xx 重试，4xx 直接降级。
   - Qdrant store 首次使用时惰性初始化（`_get_vector_store()`），导入 `app.core` 不连接 Qdrant。
   - `get_query_engine()`：统一组装过滤器与后处理器链。
-  - Qdrant 文档管理：`adoc_exists`、`delete_nodes_by_filename`、`list_all_documents`。
+  - Qdrant 文档管理：`adoc_exists`、`get_doc_pipeline_state`、`delete_nodes_by_filename`、`delete_nodes_by_doc_hashes`、`delete_nodes_from_chunk_index`、`list_all_documents`。
   - 独立 grounding 查询：单文档 chunks 拉取、候选项命中分类、可选 rerank 精排。
 
 - `app/models.py`
@@ -116,6 +116,14 @@
 
 `force_update=true` 时，若 `(filename, scope)` 下已存在相同 `doc_hash`、`chunk_index` 从 0 连续完整、且所有切片的 `pipeline_version` 都等于当前 `PIPELINE_VERSION`，则跳过 LLM 分析、切分、embedding 与删除，返回 `status=ok`、`reused=true`、`chunks=现有切片数`；旧数据缺 `pipeline_version` 或版本不一致时全量重算。
 
+替换语义（`force_update` 非快路径）：
+
+- 插入前扫描 `(filename, scope)` 的现有切片，记录旧 `doc_hash` 集合与各 hash 的 `chunk_index`；插入成功后只删除该旧 hash 集合（不再按 filename + 排除当前 hash 删除，避免跨 worker 并发写入的新版本被误删）。
+- `doc_hash` 未变但新切片数 M 小于旧尾部时，删除同一 `doc_hash` 下 `chunk_index >= M` 的残留。
+- 切分不出任何切片：删除旧文档并返回 `status=error`、`chunks=0`。
+- 旧版本清理失败（新版本已写入）：返回 `503`，`detail` 带 `status=partial_write` / `partial_write=true`。
+- 所有入口（`/ingest`、`/ingest/batch`、`/ingest/text`）使用同一 `content.strip()` 归一化后再计算 `doc_hash`。
+
 ### 4.3 查询
 
 1. `POST /grounding/query`
@@ -130,12 +138,15 @@
 - 过滤维度：日期范围、filename 精确、filename_contains 模糊、`keywords_any/all`、`scope`。
 - `keywords_any/all` 匹配 `keywords/keyword_list`，也匹配 `scope`、`filename` 中的标签 token；`strong/moderate/weak` 兼容 `high/medium/low`。
 - `skip_rerank`：跳过重排。
-- `skip_generation`：只跑检索，回答由切片拼接兜底。
+- `skip_generation`：只跑检索，回答由切片拼接兜底；检索失败与生成失败使用同一错误映射。
 - 错误映射：上游 LLM 429/5xx/超时 → 503（透传 `Retry-After`）；上游 4xx 配置错误 → 502；池耗尽 → 503。`/chat/lod` 一致。
+- 查询缓存：成功结果写入 TTLCache（1h）；`rerank_degraded=true` 的降级结果不写缓存，避免把降级排序固化到 TTL 内。
 
 2. `POST /chat/lod`
-- 两阶段：L1 选 Top 文档 -> L2 仅在这些文档中检索并生成。
-- 过滤维度与 `/chat` 对齐：L2 会保留日期、filename、filename_contains、keywords 与 scope 过滤。
+- 两阶段：L1 选 Top 文档（仅检索，不重排）-> L2 仅在这些文档内检索并生成（LOD 请求唯一的重排阶段）。
+- `skip_rerank` / `skip_generation` 与 `/chat` 一致透传；`skip_generation=true` 时 L2 只检索，回答由切片拼接兜底。
+- `rerank_degraded` 返回 L2 重排的真实降级状态，不是固定值。
+- 过滤维度与 `/chat` 对齐：L2 会保留日期、filename_contains、keywords 与 scope 过滤，并按 L1 选中的精确 `(filename, scope)` 对过滤（无 scope 文档用 payload 缺失匹配）。
 - 当前不接入缓存。
 
 ### 4.4 文档管理
@@ -153,8 +164,7 @@
 - `filename_contains` 文本匹配（不区分大小写）
 - `scope` 精确匹配
 - `keyword_list`：`keywords_any` 生成单个 `IN`（MatchAny）条件；`keywords_all` 生成逐关键词 `EQ` 条件（AND 语义）。仅关键词非空时添加。
-- `filenames_in`（LOD 二阶段）
-- `scopes_in`（LOD 二阶段内部使用）
+- `doc_identities`（LOD 二阶段：按 L1 选中的精确 `(filename, scope)` 对构造 OR-of-AND 过滤，无 scope 文档用 `IS_EMPTY` 匹配，避免 filenames×scopes 交叉泄漏）
 
 2. Postprocessor 链（按顺序）
 - `ContentFilterPostprocessor`
@@ -248,6 +258,8 @@
 - `test/test_grounding.py`：grounding 请求/响应与新 metadata 测试。
 - `test/test_grounding_regression.py`：生产回归 fixture（7 样本）的 tier 与缺失样本测试。
 - `test/test_ingest_pipeline_version.py`：`force_update` 流水线版本快路径与 `pipeline_version` metadata 测试。
+- `test/test_ingest_dedupe.py`：同文档 in-flight 合并、串行化与锁回收测试。
+- `test/test_ingest_replacement.py`：空产出清理、收缩尾部裁剪、入口 hash 一致、旧 hash 集合精确删除、删除失败 503 测试。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
 - `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 - `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化缓存与测试环境隔离。
