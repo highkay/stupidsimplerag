@@ -1206,40 +1206,58 @@ def _ensure_hybrid_collection(
     _ensure_payload_indexes(client, collection_name)
 
 
+_PAYLOAD_INDEX_SPECS: Tuple[Tuple[str, qdrant_models.PayloadSchemaType], ...] = (
+    ("date_numeric", qdrant_models.PayloadSchemaType.INTEGER),
+    ("doc_hash", qdrant_models.PayloadSchemaType.KEYWORD),
+    ("scope", qdrant_models.PayloadSchemaType.KEYWORD),
+    ("filename", qdrant_models.PayloadSchemaType.KEYWORD),
+    ("keyword_list", qdrant_models.PayloadSchemaType.KEYWORD),
+)
+
+
 def _ensure_payload_indexes(client: QdrantClient, collection_name: str) -> None:
-    """Create payload indexes used by filters (idempotent if they already exist)."""
+    """Create missing payload indexes, never modifying existing ones.
+
+    Existing indexes are kept as-is even when their config differs from the
+    declared one (production ``filename`` is a manually built ``prefix: true``
+    index).  Failures are logged instead of being swallowed so a broken index
+    setup is visible, but they never abort startup.
+    """
     try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="date_numeric",
-            field_schema=qdrant_models.PayloadSchemaType.INTEGER,
+        collection_info = client.get_collection(collection_name)
+    except Exception as exc:
+        logger.warning(
+            "Unable to list payload indexes collection=%s: %s; skipping index creation "
+            "to avoid replacing existing indexes",
+            collection_name,
+            exc,
         )
-    except Exception:
-        pass
-    try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="doc_hash",
-            field_schema=qdrant_models.PayloadSchemaType.KEYWORD,
-        )
-    except Exception:
-        pass
-    try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="scope",
-            field_schema=qdrant_models.PayloadSchemaType.KEYWORD,
-        )
-    except Exception:
-        pass
-    try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="filename",
-            field_schema=qdrant_models.PayloadSchemaType.KEYWORD,
-        )
-    except Exception:
-        pass
+        return
+
+    existing_fields = set(getattr(collection_info, "payload_schema", None) or {})
+    for field_name, field_schema in _PAYLOAD_INDEX_SPECS:
+        if field_name in existing_fields:
+            logger.info(
+                "payload index present: %s collection=%s", field_name, collection_name
+            )
+            continue
+        try:
+            client.create_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
+                field_schema=field_schema,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to create payload index field=%s collection=%s: %s",
+                field_name,
+                collection_name,
+                exc,
+            )
+        else:
+            logger.info(
+                "payload index created: %s collection=%s", field_name, collection_name
+            )
 
 
 def _append_port_if_missing(raw_url: str, default_port: int) -> str:

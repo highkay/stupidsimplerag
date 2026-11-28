@@ -306,7 +306,7 @@ curl -X POST http://localhost:8000/chat \
 2. `reset_qdrant.py`
 - 删除并重建集合（危险操作）。
 - 默认会交互确认；`-y` 跳过确认。
-- 重建后会创建 `date_numeric`、`doc_hash`、`scope`、`filename` payload index。
+- 重建后会创建 `date_numeric`、`doc_hash`、`scope`、`filename`、`keyword_list` payload index；创建失败只记 WARNING。
 
 3. `preload_models.py`
 - 提前下载 FastEmbed 稀疏模型到 `FASTEMBED_CACHE_PATH`。

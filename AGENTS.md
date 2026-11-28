@@ -21,7 +21,7 @@
 
 3. 存储层
 - Qdrant 单集合（Dense: `text-dense`；Sparse: BM42）。
-- 自动创建 payload index：`date_numeric`、`doc_hash`、`scope`、`filename`。
+- 自动创建 payload index：`date_numeric`、`doc_hash`、`scope`、`filename`、`keyword_list`。已存在的索引原样保留（即使配置不同，如手工建的 `prefix: true`），创建失败只记 WARNING，不中断启动。
 
 4. 模型层
 - LLM/Embedding/Rerank 均走 OpenAI 兼容协议。

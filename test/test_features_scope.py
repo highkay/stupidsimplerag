@@ -1,4 +1,6 @@
 import datetime
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from llama_index.core.schema import TextNode, NodeWithScore
@@ -293,11 +295,20 @@ def test_ensure_hybrid_collection_tolerates_concurrent_create_conflict():
         def create_payload_index(self, **kwargs):
             self.indexes.append(kwargs["field_name"])
 
+        def get_collection(self, _collection_name):
+            return SimpleNamespace(payload_schema={})
+
     client = RaceClient()
 
     _ensure_hybrid_collection(client, "race", 1536)
 
-    assert client.indexes == ["date_numeric", "doc_hash", "scope", "filename"]
+    assert client.indexes == [
+        "date_numeric",
+        "doc_hash",
+        "scope",
+        "filename",
+        "keyword_list",
+    ]
 
 
 @pytest.mark.asyncio
