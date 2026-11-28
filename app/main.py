@@ -141,6 +141,60 @@ def _llm_upstream_http_exception(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=str(exc))
 
 
+def _is_transient_infra_error(exc: BaseException) -> bool:
+    """Classify storage/embedding transport faults that can clear on retry.
+
+    Qdrant and the embedding gateway fail independently of the LLM pool. Once
+    their own retry budgets are exhausted these faults must surface as a
+    retryable 503, not as an unclassified 500.
+    """
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.TimeoutException,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+            asyncio.TimeoutError,
+            TimeoutError,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = int(getattr(exc.response, "status_code", 0) or 0)
+        return status == 429 or status >= 500
+    if isinstance(exc, (APIConnectionError, APITimeoutError)):
+        return True
+    try:
+        from qdrant_client.http.exceptions import (
+            ResponseHandlingException,
+            UnexpectedResponse,
+        )
+
+        if isinstance(exc, ResponseHandlingException):
+            return True
+        if isinstance(exc, UnexpectedResponse):
+            status = int(getattr(exc, "status_code", 0) or 0)
+            return status == 429 or status >= 500
+    except ImportError:
+        return False
+    return False
+
+
+def _raise_if_transient_infra(exc: Exception) -> None:
+    """Surface a terminal storage/embedding fault as a retryable 503.
+
+    No Retry-After is emitted: the backend supplied no retry hint.
+    """
+    if not _is_transient_infra_error(exc):
+        return
+    logger.warning("Transient storage/embedding failure: %s", exc)
+    raise HTTPException(
+        status_code=503,
+        detail="Storage or embedding backend temporarily unavailable; please retry later",
+    ) from exc
+
+
 def _is_transient_query_error(exc: BaseException) -> bool:
     """Retry only genuinely transient network errors.
 
@@ -668,6 +722,9 @@ async def ingest_api(
     except DocumentAnalysisError as exc:
         status_code = 503 if getattr(exc, "retryable", True) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_if_transient_infra(exc)
+        raise
     status = "skipped" if skipped else "ok"
     logger.info(
         "Ingest complete file=%s status=%s chunks=%d",
@@ -815,6 +872,9 @@ async def ingest_text_api(request: Request, body: TextIngestRequest) -> IngestRe
     except DocumentAnalysisError as exc:
         status_code = 503 if getattr(exc, "retryable", True) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_if_transient_infra(exc)
+        raise
     status = "skipped" if skipped else "ok"
     logger.info(
         "Text ingest complete filename=%s status=%s chunks=%d",
@@ -866,19 +926,23 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
         if retriever is None:
             raise HTTPException(status_code=500, detail="Retriever unavailable")
         query_bundle = QueryBundle(req.query)
-        async for attempt in AsyncRetrying(
-            reraise=True,
-            retry=retry_if_exception(_is_transient_query_error),
-            stop=stop_after_attempt(QUERY_MAX_RETRIES),
-            wait=wait_exponential_jitter(
-                initial=QUERY_RETRY_BACKOFF,
-                max=QUERY_RETRY_BACKOFF * 8,
-                jitter=QUERY_RETRY_BACKOFF,
-            ),
-            before_sleep=_log_query_retry,
-        ):
-            with attempt:
-                source_nodes = await retriever.aretrieve(query_bundle)
+        try:
+            async for attempt in AsyncRetrying(
+                reraise=True,
+                retry=retry_if_exception(_is_transient_query_error),
+                stop=stop_after_attempt(QUERY_MAX_RETRIES),
+                wait=wait_exponential_jitter(
+                    initial=QUERY_RETRY_BACKOFF,
+                    max=QUERY_RETRY_BACKOFF * 8,
+                    jitter=QUERY_RETRY_BACKOFF,
+                ),
+                before_sleep=_log_query_retry,
+            ):
+                with attempt:
+                    source_nodes = await retriever.aretrieve(query_bundle)
+        except Exception as exc:
+            _raise_if_transient_infra(exc)
+            raise
         postprocessors = getattr(engine, "_node_postprocessors", []) or []
         for processor in postprocessors:
             try:
@@ -910,6 +974,7 @@ async def chat_api(req: ChatRequest) -> ChatResponse:
         except Exception as exc:
             # Map every upstream LLM failure class consistently (429/5xx/timeout
             # -> 503 with Retry-After passthrough; permanent config -> 502).
+            _raise_if_transient_infra(exc)
             logger.warning("LLM upstream error during chat generation: %s", exc)
             raise _llm_upstream_http_exception(exc) from exc
         source_nodes = getattr(response, "source_nodes", []) or []
@@ -948,6 +1013,9 @@ async def grounding_api(req: GroundingRequest) -> GroundingResponse:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_if_transient_infra(exc)
+        raise
 
 
 @app.post("/chat/lod", response_model=ChatResponse)
@@ -981,6 +1049,7 @@ async def chat_lod_api(req: ChatRequest) -> ChatResponse:
             detail="LLM model pool temporarily exhausted; please retry",
         ) from exc
     except Exception as exc:
+        _raise_if_transient_infra(exc)
         logger.warning("LLM upstream error during LOD search: %s", exc)
         raise _llm_upstream_http_exception(exc) from exc
         
