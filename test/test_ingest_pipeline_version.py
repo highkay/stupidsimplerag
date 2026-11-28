@@ -17,6 +17,7 @@ def _pipeline_state(
         doc_hashes={doc_hash},
         chunk_indices=set(chunk_indices),
         pipeline_versions=set(pipeline_versions),
+        chunks_by_hash={doc_hash: set(chunk_indices)},
     )
 
 
@@ -81,8 +82,10 @@ def test_force_update_recomputes_when_existing_chunks_have_no_pipeline_version(
     ) as mock_analyze, patch(
         "app.main.insert_nodes", new=AsyncMock()
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename", new=AsyncMock()
-    ) as mock_delete:
+        "app.main.delete_nodes_by_doc_hashes", new=AsyncMock()
+    ) as mock_hash_delete, patch(
+        "app.main.delete_nodes_from_chunk_index", new=AsyncMock()
+    ) as mock_tail_prune:
         response = _post_force_update(client, content, "legacy.md")
 
     assert response.status_code == 200
@@ -91,9 +94,10 @@ def test_force_update_recomputes_when_existing_chunks_have_no_pipeline_version(
     assert data["chunks"] >= 1
     mock_analyze.assert_awaited_once()
     mock_insert.assert_awaited_once()
-    mock_delete.assert_awaited_once_with(
-        "legacy.md", scope=None, exclude_doc_hash=doc_hash
-    )
+    # Same doc_hash with enough chunks: the insert overwrites everything,
+    # so neither an old-hash delete nor a tail prune is needed.
+    mock_hash_delete.assert_not_awaited()
+    mock_tail_prune.assert_not_awaited()
 
 
 def test_force_update_recomputes_when_chunk_indices_have_gap(client, monkeypatch):
@@ -114,8 +118,10 @@ def test_force_update_recomputes_when_chunk_indices_have_gap(client, monkeypatch
     ) as mock_analyze, patch(
         "app.main.insert_nodes", new=AsyncMock()
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename", new=AsyncMock()
-    ) as mock_delete:
+        "app.main.delete_nodes_by_doc_hashes", new=AsyncMock()
+    ) as mock_hash_delete, patch(
+        "app.main.delete_nodes_from_chunk_index", new=AsyncMock()
+    ) as mock_tail_prune:
         response = _post_force_update(client, content, "gap.md")
 
     assert response.status_code == 200
@@ -123,8 +129,10 @@ def test_force_update_recomputes_when_chunk_indices_have_gap(client, monkeypatch
     assert data["reused"] is False
     mock_analyze.assert_awaited_once()
     mock_insert.assert_awaited_once()
-    mock_delete.assert_awaited_once_with(
-        "gap.md", scope=None, exclude_doc_hash=doc_hash
+    mock_hash_delete.assert_not_awaited()
+    # The old chunk 2 is stale once the rewrite produces fewer chunks.
+    mock_tail_prune.assert_awaited_once_with(
+        "gap.md", doc_hash, data["chunks"], scope=None
     )
 
 
@@ -148,7 +156,7 @@ def test_force_update_recomputes_and_prunes_when_doc_hash_differs(
     ) as mock_analyze, patch(
         "app.main.insert_nodes", new=AsyncMock()
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename", new=AsyncMock()
+        "app.main.delete_nodes_by_doc_hashes", new=AsyncMock()
     ) as mock_delete:
         response = _post_force_update(client, content, "changed.md")
 
@@ -158,7 +166,7 @@ def test_force_update_recomputes_and_prunes_when_doc_hash_differs(
     mock_analyze.assert_awaited_once()
     mock_insert.assert_awaited_once()
     mock_delete.assert_awaited_once_with(
-        "changed.md", scope=None, exclude_doc_hash=doc_hash
+        "changed.md", ["older-doc-hash"], scope=None
     )
 
 

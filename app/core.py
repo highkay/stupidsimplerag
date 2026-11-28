@@ -7,7 +7,17 @@ import datetime
 import asyncio
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -1387,11 +1397,11 @@ def _build_scoped_filter(
     *,
     filename: Optional[str] = None,
     doc_hash: Optional[str] = None,
-    exclude_doc_hash: Optional[str] = None,
+    doc_hashes: Optional[Iterable[str]] = None,
+    min_chunk_index: Optional[int] = None,
     scope: Optional[str],
 ) -> qdrant_models.Filter:
     must: List[Any] = []
-    must_not: List[Any] = []
     if filename:
         must.append(
             qdrant_models.FieldCondition(
@@ -1404,10 +1414,22 @@ def _build_scoped_filter(
                 key="doc_hash", match=qdrant_models.MatchValue(value=doc_hash)
             )
         )
-    if exclude_doc_hash:
-        must_not.append(
+    if doc_hashes is not None:
+        hashes = sorted({value for value in doc_hashes if value})
+        if not hashes:
+            # An empty hash set would silently degrade into a filename-wide
+            # delete and wipe the version that was just written.
+            raise ValueError("doc_hashes filter requires at least one doc_hash")
+        must.append(
             qdrant_models.FieldCondition(
-                key="doc_hash", match=qdrant_models.MatchValue(value=exclude_doc_hash)
+                key="doc_hash", match=qdrant_models.MatchAny(any=hashes)
+            )
+        )
+    if min_chunk_index is not None:
+        must.append(
+            qdrant_models.FieldCondition(
+                key="chunk_index",
+                range=qdrant_models.Range(gte=min_chunk_index),
             )
         )
     if scope:
@@ -1416,10 +1438,9 @@ def _build_scoped_filter(
                 key="scope", match=qdrant_models.MatchValue(value=scope)
             )
         )
-        return qdrant_models.Filter(must=must, must_not=must_not)
+        return qdrant_models.Filter(must=must)
     return qdrant_models.Filter(
         must=must,
-        must_not=must_not,
         min_should=qdrant_models.MinShould(
             conditions=_unscoped_payload_conditions(),
             min_count=1,
@@ -1924,6 +1945,7 @@ class DocPipelineState(NamedTuple):
     doc_hashes: set[str]
     chunk_indices: set[int]
     pipeline_versions: set[Any]
+    chunks_by_hash: Optional[dict[str, set[int]]] = None
 
     @property
     def complete(self) -> bool:
@@ -1957,6 +1979,7 @@ async def get_doc_pipeline_state(
         doc_hashes: set[str] = set()
         chunk_indices: set[int] = set()
         pipeline_versions: set[Any] = set()
+        chunks_by_hash: dict[str, set[int]] = {}
         offset = None
         while True:
             points, next_offset = await client.scroll(
@@ -1969,17 +1992,22 @@ async def get_doc_pipeline_state(
             )
             for point in points:
                 payload = point.payload or {}
-                doc_hashes.add(payload.get("doc_hash"))
+                point_doc_hash = payload.get("doc_hash")
+                doc_hashes.add(point_doc_hash)
                 chunk_index = payload.get("chunk_index")
                 if isinstance(chunk_index, int):
                     chunk_indices.add(chunk_index)
+                    if isinstance(point_doc_hash, str) and point_doc_hash:
+                        chunks_by_hash.setdefault(point_doc_hash, set()).add(chunk_index)
                 pipeline_versions.add(payload.get("pipeline_version"))
             if not points or next_offset is None:
                 break
             offset = next_offset
         if not chunk_indices:
             return None
-        return DocPipelineState(doc_hashes, chunk_indices, pipeline_versions)
+        return DocPipelineState(
+            doc_hashes, chunk_indices, pipeline_versions, chunks_by_hash
+        )
     except Exception as exc:
         logger.warning(
             "get_doc_pipeline_state check failed filename=%s scope=%s: %s",
@@ -2039,49 +2067,127 @@ async def adoc_exists(doc_hash: str, scope: Optional[str] = None) -> bool:
         return False
 
 
-async def delete_nodes_by_filename(
-    filename: str,
-    scope: Optional[str] = None,
-    *,
-    exclude_doc_hash: Optional[str] = None,
-) -> bool:
-    """Delete all nodes associated with a specific scoped document."""
-    if not filename:
-        return False
+async def _delete_matching_points(flt: qdrant_models.Filter) -> bool:
+    """Delete every point matching ``flt``; True when at least one was deleted."""
     client = _get_async_client()
     collection = _get_collection_name()
     if not collection:
         return False
+    points, _ = await client.scroll(
+        collection_name=collection,
+        scroll_filter=flt,
+        with_payload=False,
+        limit=1,
+    )
+    if not points:
+        return False
+    await client.delete(
+        collection_name=collection,
+        points_selector=flt,
+    )
+    return True
+
+
+async def delete_nodes_by_filename(
+    filename: str,
+    scope: Optional[str] = None,
+) -> bool:
+    """Delete all nodes associated with a specific scoped document."""
+    if not filename:
+        return False
     try:
-        flt = _build_scoped_filter(
-            filename=filename,
-            scope=scope,
-            exclude_doc_hash=exclude_doc_hash,
-        )
-        points, _ = await client.scroll(
-            collection_name=collection,
-            scroll_filter=flt,
-            with_payload=False,
-            limit=1,
-        )
-        if not points:
-            return False
-        await client.delete(
-            collection_name=collection,
-            points_selector=flt,
-        )
-        logger.info(
-            "Deleted document filename=%s scope=%s exclude_doc_hash=%s",
-            filename,
-            scope,
-            exclude_doc_hash,
-        )
-        return True
+        flt = _build_scoped_filter(filename=filename, scope=scope)
+        deleted = await _delete_matching_points(flt)
+        if deleted:
+            logger.info("Deleted document filename=%s scope=%s", filename, scope)
+        return deleted
     except Exception as exc:
         logger.error(
             "Failed to delete nodes for filename=%s scope=%s: %s",
             filename,
             scope,
+            exc,
+        )
+        raise
+
+
+async def delete_nodes_by_doc_hashes(
+    filename: str,
+    doc_hashes: Iterable[str],
+    scope: Optional[str] = None,
+) -> bool:
+    """Delete exactly the listed ``doc_hash`` versions of one scoped document.
+
+    ``force_update`` snapshots the old hashes before inserting the replacement,
+    so a version written by a concurrent request in between never matches this
+    delete. A filename-wide delete with "exclude current hash" would remove it.
+    """
+    hashes = sorted({value for value in doc_hashes if value})
+    if not filename or not hashes:
+        return False
+    try:
+        flt = _build_scoped_filter(
+            filename=filename, doc_hashes=hashes, scope=scope
+        )
+        deleted = await _delete_matching_points(flt)
+        if deleted:
+            logger.info(
+                "Deleted superseded document versions filename=%s scope=%s doc_hashes=%s",
+                filename,
+                scope,
+                hashes,
+            )
+        return deleted
+    except Exception as exc:
+        logger.error(
+            "Failed to delete superseded versions for filename=%s scope=%s "
+            "doc_hashes=%s: %s",
+            filename,
+            scope,
+            hashes,
+            exc,
+        )
+        raise
+
+
+async def delete_nodes_from_chunk_index(
+    filename: str,
+    doc_hash: str,
+    min_chunk_index: int,
+    scope: Optional[str] = None,
+) -> bool:
+    """Delete chunks of ``doc_hash`` whose ``chunk_index`` is >= ``min_chunk_index``.
+
+    A shrunk re-ingest rewrites chunk ids 0..M-1 in place and leaves the old
+    tail M..N-1 behind; this removes exactly that tail.
+    """
+    if not filename or not doc_hash:
+        return False
+    try:
+        flt = _build_scoped_filter(
+            filename=filename,
+            doc_hash=doc_hash,
+            min_chunk_index=min_chunk_index,
+            scope=scope,
+        )
+        deleted = await _delete_matching_points(flt)
+        if deleted:
+            logger.info(
+                "Pruned stale chunk tail filename=%s scope=%s doc_hash=%s min_chunk_index=%d",
+                filename,
+                scope,
+                doc_hash,
+                min_chunk_index,
+            )
+        return deleted
+    except Exception as exc:
+        logger.error(
+            "Failed to prune stale chunk tail for filename=%s scope=%s "
+            "doc_hash=%s min_chunk_index=%d: %s",
+            filename,
+            scope,
+            doc_hash,
+            min_chunk_index,
             exc,
         )
         raise

@@ -35,7 +35,9 @@ from app.core import (
     get_collection_metrics,
     get_query_engine,
     insert_nodes,
+    delete_nodes_by_doc_hashes,
     delete_nodes_by_filename,
+    delete_nodes_from_chunk_index,
     list_all_documents,
     perform_hierarchical_search,
     shutdown_resources,
@@ -100,6 +102,7 @@ INSERT_RETRY_BACKOFF = float(os.getenv("INGEST_INSERT_RETRY_BACKOFF", "2.0"))
 QUERY_MAX_RETRIES = max(1, int(os.getenv("QUERY_MAX_RETRIES", "3")))
 QUERY_RETRY_BACKOFF = float(os.getenv("QUERY_RETRY_BACKOFF", "2.0"))
 _INGEST_DOC_LOCKS: Dict[str, asyncio.Lock] = {}
+_INGEST_DOC_LOCK_WAITERS: Dict[str, int] = {}
 _INGEST_REQUEST_FUTURES: Dict[str, asyncio.Future] = {}
 
 
@@ -277,6 +280,32 @@ def _ingest_doc_key(filename: str, scope: Optional[str]) -> str:
     return f"{filename}|{_normalize_scope(scope) or ''}"
 
 
+@asynccontextmanager
+async def _ingest_doc_lock(doc_key: str):
+    """Serialize one ``(filename, scope)`` document without leaking lock entries.
+
+    Waiters are counted before they block, so the last one to leave removes the
+    per-document entry. Without this the dict grows with every document ever
+    ingested.
+    """
+    _INGEST_DOC_LOCK_WAITERS[doc_key] = _INGEST_DOC_LOCK_WAITERS.get(doc_key, 0) + 1
+    lock = _INGEST_DOC_LOCKS.get(doc_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _INGEST_DOC_LOCKS[doc_key] = lock
+    try:
+        async with lock:
+            yield
+    finally:
+        remaining = _INGEST_DOC_LOCK_WAITERS.get(doc_key, 1) - 1
+        if remaining > 0:
+            _INGEST_DOC_LOCK_WAITERS[doc_key] = remaining
+        else:
+            _INGEST_DOC_LOCK_WAITERS.pop(doc_key, None)
+            if _INGEST_DOC_LOCKS.get(doc_key) is lock:
+                _INGEST_DOC_LOCKS.pop(doc_key, None)
+
+
 def _ingest_request_key(
     filename: str,
     *,
@@ -440,6 +469,27 @@ class IngestOutcome(NamedTuple):
     doc_hash: str
     reused_chunks: Optional[int] = None
     timings: Optional[Dict[str, float]] = None
+    empty: bool = False
+
+
+class IngestCleanupError(RuntimeError):
+    """Cleanup of superseded chunks failed after the ingest wrote the store."""
+
+    def __init__(self, message: str, *, partial_write: bool):
+        super().__init__(message)
+        self.partial_write = partial_write
+
+
+def _ingest_cleanup_http_exception(exc: IngestCleanupError) -> HTTPException:
+    """503 with an explicit partial-write marker: the request must not look ok."""
+    return HTTPException(
+        status_code=503,
+        detail={
+            "status": "partial_write" if exc.partial_write else "cleanup_failed",
+            "partial_write": exc.partial_write,
+            "detail": str(exc),
+        },
+    )
 
 
 def _can_reuse_existing_doc(
@@ -457,13 +507,21 @@ def _build_ingest_response(
     *, filename: str, scope: Optional[str], outcome: IngestOutcome
 ) -> IngestResponse:
     reused = outcome.reused_chunks is not None
+    if outcome.skipped:
+        status = "skipped"
+    elif outcome.empty:
+        # Processing produced no chunks: that is not a successful ingest.
+        status = "error"
+    else:
+        status = "ok"
     return IngestResponse(
-        status="skipped" if outcome.skipped else "ok",
+        status=status,
         chunks=outcome.reused_chunks if reused else len(outcome.nodes),
         filename=filename,
         doc_hash=outcome.doc_hash,
         scope=scope,
         reused=reused,
+        error="no chunks produced from document content" if outcome.empty else None,
     )
 
 
@@ -498,6 +556,83 @@ def _log_ingest_timings(
     )
 
 
+async def _prune_superseded_chunks(
+    *,
+    filename: str,
+    scope: Optional[str],
+    current_doc_hash: str,
+    existing_doc: Optional[DocPipelineState],
+    new_chunk_count: int,
+    new_version_stored: bool,
+) -> None:
+    """Remove chunks of versions replaced by the current ingest.
+
+    ``existing_doc`` is the pre-insert snapshot. A changed ``doc_hash`` deletes
+    exactly the snapshotted old hashes; an unchanged hash only needs the tail
+    ``chunk_index >= new_chunk_count`` removed (a shrunk re-ingest rewrites the
+    leading ids in place). A 0-chunk replacement deletes every snapshot hash.
+    """
+    if existing_doc is None:
+        return
+
+    if new_version_stored:
+        old_hashes = sorted(
+            value
+            for value in existing_doc.doc_hashes
+            if value and value != current_doc_hash
+        )
+        kept_indices = (existing_doc.chunks_by_hash or {}).get(
+            current_doc_hash
+        ) or set()
+        tail_floor = (
+            new_chunk_count
+            if kept_indices and max(kept_indices) >= new_chunk_count
+            else None
+        )
+    else:
+        old_hashes = sorted(value for value in existing_doc.doc_hashes if value)
+        tail_floor = None
+
+    if not old_hashes and tail_floor is None:
+        return
+
+    failures: List[Exception] = []
+    if old_hashes:
+        try:
+            await delete_nodes_by_doc_hashes(filename, old_hashes, scope=scope)
+        except Exception as exc:
+            failures.append(exc)
+    if tail_floor is not None:
+        try:
+            await delete_nodes_from_chunk_index(
+                filename, current_doc_hash, tail_floor, scope=scope
+            )
+        except Exception as exc:
+            failures.append(exc)
+    if failures:
+        logger.error(
+            "Ingest cleanup failed filename=%s scope=%s new_doc_hash=%s "
+            "old_doc_hashes=%s tail_floor=%s partial_write=%s errors=%s",
+            filename,
+            scope,
+            current_doc_hash,
+            old_hashes,
+            tail_floor,
+            new_version_stored,
+            [str(exc) for exc in failures],
+        )
+        state = (
+            "partial write: new version stored but stale chunks remain"
+            if new_version_stored
+            else "failed to remove previous document chunks"
+        )
+        raise IngestCleanupError(
+            f"{state} for filename={filename} scope={scope} "
+            f"old_doc_hashes={old_hashes} tail_floor={tail_floor}: {failures[0]}",
+            partial_write=new_version_stored,
+        ) from failures[0]
+
+
 async def _process_and_insert_content(
     filename: str,
     content: str,
@@ -524,17 +659,11 @@ async def _process_and_insert_content(
     
     timings: Dict[str, float] = {}
     lookup_started = time.monotonic()
-    if not force_update and await adoc_exists(doc_hash, scope=scope):
-        logger.info(
-            "Skipping ingest for file=%s doc_hash=%s scope=%s (already exists)",
-            filename,
-            doc_hash,
-            scope,
-        )
-        timings["lookup_ms"] = _elapsed_ms(lookup_started)
-        return IngestOutcome([], True, doc_hash, timings=timings)
-
+    existing_doc: Optional[DocPipelineState] = None
     if force_update:
+        # Snapshot the current versions BEFORE the insert: the replacement must
+        # delete exactly these hashes, never a filename-wide filter that could
+        # also hit a version a concurrent worker writes in between.
         existing_doc = await get_doc_pipeline_state(filename, scope=scope)
         if _can_reuse_existing_doc(existing_doc, doc_hash):
             logger.info(
@@ -553,6 +682,15 @@ async def _process_and_insert_content(
                 reused_chunks=len(existing_doc.chunk_indices),
                 timings=timings,
             )
+    elif await adoc_exists(doc_hash, scope=scope):
+        logger.info(
+            "Skipping ingest for file=%s doc_hash=%s scope=%s (already exists)",
+            filename,
+            doc_hash,
+            scope,
+        )
+        timings["lookup_ms"] = _elapsed_ms(lookup_started)
+        return IngestOutcome([], True, doc_hash, timings=timings)
     timings["lookup_ms"] = _elapsed_ms(lookup_started)
 
     start = time.monotonic()
@@ -580,37 +718,50 @@ async def _process_and_insert_content(
         )
         if force_update:
             logger.info(
-                "Force update enabled: pruning old nodes for filename=%s scope=%s current_doc_hash=%s",
+                "Force update enabled: pruning superseded chunks for filename=%s scope=%s current_doc_hash=%s",
                 filename,
                 scope,
                 doc_hash,
             )
             _clear_query_cache(f"force_update replace filename={filename} scope={scope}")
-            try:
-                await delete_nodes_by_filename(
-                    filename,
-                    scope=scope,
-                    exclude_doc_hash=doc_hash,
-                )
-            except Exception:
-                logger.exception(
-                    "force_update prune failed for filename=%s scope=%s",
-                    filename,
-                    scope,
-                )
-                raise
+            await _prune_superseded_chunks(
+                filename=filename,
+                scope=scope,
+                current_doc_hash=doc_hash,
+                existing_doc=existing_doc,
+                new_chunk_count=len(nodes),
+                new_version_stored=True,
+            )
     else:
         logger.warning(
             "Skipping insert for file=%s because no nodes were produced",
             filename,
         )
+        if force_update:
+            # An empty re-ingest replaces the document with nothing: the old
+            # chunks must go, otherwise the store keeps a document the ingest
+            # just claimed to replace.
+            logger.warning(
+                "Empty force_update output: removing previous chunks for filename=%s scope=%s",
+                filename,
+                scope,
+            )
+            _clear_query_cache(f"force_update empty filename={filename} scope={scope}")
+            await _prune_superseded_chunks(
+                filename=filename,
+                scope=scope,
+                current_doc_hash=doc_hash,
+                existing_doc=existing_doc,
+                new_chunk_count=0,
+                new_version_stored=False,
+            )
     total_elapsed = time.monotonic() - start
     logger.debug(
         "Ingest pipeline finished file=%s total_duration=%.2fs",
         filename,
         total_elapsed,
     )
-    return IngestOutcome(nodes, False, doc_hash, timings=timings)
+    return IngestOutcome(nodes, False, doc_hash, timings=timings, empty=not nodes)
 
 
 async def _process_and_insert_content_deduped(
@@ -622,6 +773,9 @@ async def _process_and_insert_content_deduped(
     scope: Optional[str] = None,
 ) -> IngestOutcome:
     scope = _normalize_scope(scope)
+    # One normalization for every ingest entry point, so the same document
+    # uploaded as a file or posted as text hashes identically.
+    content = content.strip()
     doc_hash = compute_doc_hash(content)
     doc_key = _ingest_doc_key(filename, scope)
     request_key = _ingest_request_key(
@@ -643,8 +797,7 @@ async def _process_and_insert_content_deduped(
         )
         return await asyncio.shield(existing)
 
-    lock = _INGEST_DOC_LOCKS.setdefault(doc_key, asyncio.Lock())
-    async with lock:
+    async with _ingest_doc_lock(doc_key):
         existing = _INGEST_REQUEST_FUTURES.get(request_key)
         if existing is not None:
             logger.info(
@@ -761,6 +914,8 @@ async def ingest_api(
         outcome = await _process_and_insert_content_deduped(
             file.filename, content, ingest_date, force_update=force_update, scope=scope
         )
+    except IngestCleanupError as exc:
+        raise _ingest_cleanup_http_exception(exc) from exc
     except DocumentAnalysisError as exc:
         status_code = 503 if getattr(exc, "retryable", True) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
@@ -910,6 +1065,8 @@ async def ingest_text_api(request: Request, body: TextIngestRequest) -> IngestRe
         outcome = await _process_and_insert_content_deduped(
             filename, content, ingest_date, force_update=body.force_update, scope=scope
         )
+    except IngestCleanupError as exc:
+        raise _ingest_cleanup_http_exception(exc) from exc
     except DocumentAnalysisError as exc:
         status_code = 503 if getattr(exc, "retryable", True) else 502
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc

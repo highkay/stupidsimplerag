@@ -103,12 +103,15 @@ uvicorn app.main:app --reload
 `/ingest` 与 `/ingest/batch`：
 
 - 支持 `.md` / `.txt`
-- `force_update`（可选）：`true` 时先成功写入新版本，再按 `(filename, scope)` 删除旧 `doc_hash` 切片，避免分析或写入失败导致旧文档丢失
+- `force_update`（可选）：`true` 时先成功写入新版本，再按插入前扫描到的 `(filename, scope)` 旧 `doc_hash` 集合精确删除旧切片（不再用 `filename + exclude 当前 hash` 的全量删除），避免分析或写入失败导致旧文档丢失
 - `force_update` 快路径：若 `(filename, scope)` 下已存在相同 `doc_hash`、`chunk_index` 从 0 连续完整、且所有切片的 `pipeline_version` 都等于当前 `PIPELINE_VERSION`，则跳过 LLM 分析、切分、embedding 与删除，直接返回 `status=ok`、`reused=true`、`chunks=现有切片数`；缺版本字段的旧数据或版本不一致仍全量重算
+- `force_update` 收缩裁剪：`doc_hash` 未变但新版本切片数 M 少于旧版本 N 时，写入后删除同一 `doc_hash` 下 `chunk_index >= M` 的残留尾部
+- `force_update` 空产出：切分不出任何切片时删除旧文档并返回 `status=error`（`chunks=0`，`error=no chunks produced ...`），不会留下旧文档还报 `ok`
+- 旧版本清理失败（新版本已写入）→ `503`，响应 `detail` 带 `status=partial_write` / `partial_write=true` 标记（避免 `ok` 掩盖残留）
 - `scope`（可选）：逻辑命名空间，作为文档身份的一部分写入 metadata
 - 可选请求头 `X-File-Mtime`：支持 Unix 时间戳（秒/毫秒）或 ISO 时间，按 `APP_TIMEZONE`（或 `TZ`）归一为日期
 - 若无可解析 `X-File-Mtime` 且文件名无日期，默认使用应用时区当天日期（与 `/ingest/text` 一致）
-- 同一 `(filename, scope, doc_hash, ingest_date, force_update)` 的并发重复请求会做 in-flight 合并；若同一 `(filename, scope)` 的不同版本同时到达，则会串行执行，避免 `force_update` 重试把同一文档反复 delete + partial reinsert
+- 同一 `(filename, scope, doc_hash, ingest_date, force_update)` 的并发重复请求会做 in-flight 合并；若同一 `(filename, scope)` 的不同版本同时到达，则会串行执行。`force_update` 的旧版本集合在插入前扫描，插入后只删除该集合，跨 worker 并发写入的新版本不会被误删
 
 `/ingest/text` 请求体：
 
@@ -212,9 +215,10 @@ curl -X POST http://localhost:8000/chat \
 ## 关键实现细节（与代码一致）
 
 1. 去重与幂等
-- `doc_hash = sha256(content)`。
+- `doc_hash = sha256(content.strip())`：`/ingest`、`/ingest/batch` 与 `/ingest/text` 走同一归一化（先 `strip`），同一文档不管从哪个入口进来 hash 一致。
 - 若同一 `scope` 内已存在相同 `doc_hash` 且未 `force_update`，入库返回 `status=skipped`。
 - `force_update` 在文档内容、切片完整性与 `pipeline_version` 全部匹配时返回 `status=ok`、`reused=true`，不重复调用 LLM 或 embedding；流水线变更时 bump `app/ingest.py` 的 `PIPELINE_VERSION` 即可让旧切片全量重算。
+- 切片数为 0 时（空文件或切分不出内容）返回 `status=error`、`chunks=0`；`force_update` 下旧文档会被删除。
 - 节点 ID 使用 `md5(doc_hash + scope + chunk_idx)`，避免跨 scope 冲突。
 - `scope` 参与文档身份；同内容可在不同 scope 中并存。
 

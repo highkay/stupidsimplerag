@@ -472,9 +472,12 @@ def test_force_update_analysis_failure_does_not_delete_existing_doc(client):
         "app.main.insert_nodes",
         new=AsyncMock(return_value=None),
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename",
+        "app.main.delete_nodes_by_doc_hashes",
         new=AsyncMock(return_value=True),
-    ) as mock_delete:
+    ) as mock_delete, patch(
+        "app.main.delete_nodes_from_chunk_index",
+        new=AsyncMock(return_value=True),
+    ) as mock_tail_prune:
         response = client.post(
             "/ingest/text",
             json={
@@ -487,6 +490,7 @@ def test_force_update_analysis_failure_does_not_delete_existing_doc(client):
     assert response.status_code == 503
     mock_insert.assert_not_awaited()
     mock_delete.assert_not_awaited()
+    mock_tail_prune.assert_not_awaited()
 
 
 def test_force_update_prunes_old_doc_after_successful_insert(client):
@@ -502,12 +506,20 @@ def test_force_update_prunes_old_doc_after_successful_insert(client):
             },
         )
     ]
+    state = core.DocPipelineState(
+        doc_hashes={"older-doc-hash"},
+        chunk_indices={0, 1, 2},
+        pipeline_versions={1},
+        chunks_by_hash={"older-doc-hash": {0, 1, 2}},
+    )
 
-    with patch("app.main.process_file", new=AsyncMock(return_value=nodes)), patch(
+    with patch(
+        "app.main.get_doc_pipeline_state", new=AsyncMock(return_value=state)
+    ), patch("app.main.process_file", new=AsyncMock(return_value=nodes)), patch(
         "app.main.insert_nodes",
         new=AsyncMock(return_value=None),
     ) as mock_insert, patch(
-        "app.main.delete_nodes_by_filename",
+        "app.main.delete_nodes_by_doc_hashes",
         new=AsyncMock(return_value=True),
     ) as mock_delete:
         response = client.post(
@@ -522,7 +534,7 @@ def test_force_update_prunes_old_doc_after_successful_insert(client):
     assert response.status_code == 200
     mock_insert.assert_awaited_once_with(nodes)
     mock_delete.assert_awaited_once_with(
-        "same.md", scope=None, exclude_doc_hash=expected_hash
+        "same.md", ["older-doc-hash"], scope=None
     )
 
 

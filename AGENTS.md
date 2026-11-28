@@ -49,7 +49,7 @@
   - `APIReranker`（双协议 + 重试 + 同步/异步）：仅网络错误与 429/5xx 重试，4xx 直接降级。
   - Qdrant store 首次使用时惰性初始化（`_get_vector_store()`），导入 `app.core` 不连接 Qdrant。
   - `get_query_engine()`：统一组装过滤器与后处理器链。
-  - Qdrant 文档管理：`adoc_exists`、`delete_nodes_by_filename`、`list_all_documents`。
+  - Qdrant 文档管理：`adoc_exists`、`get_doc_pipeline_state`、`delete_nodes_by_filename`、`delete_nodes_by_doc_hashes`、`delete_nodes_from_chunk_index`、`list_all_documents`。
   - 独立 grounding 查询：单文档 chunks 拉取、候选项命中分类、可选 rerank 精排。
 
 - `app/models.py`
@@ -114,6 +114,14 @@
 ```
 
 `force_update=true` 时，若 `(filename, scope)` 下已存在相同 `doc_hash`、`chunk_index` 从 0 连续完整、且所有切片的 `pipeline_version` 都等于当前 `PIPELINE_VERSION`，则跳过 LLM 分析、切分、embedding 与删除，返回 `status=ok`、`reused=true`、`chunks=现有切片数`；旧数据缺 `pipeline_version` 或版本不一致时全量重算。
+
+替换语义（`force_update` 非快路径）：
+
+- 插入前扫描 `(filename, scope)` 的现有切片，记录旧 `doc_hash` 集合与各 hash 的 `chunk_index`；插入成功后只删除该旧 hash 集合（不再按 filename + 排除当前 hash 删除，避免跨 worker 并发写入的新版本被误删）。
+- `doc_hash` 未变但新切片数 M 小于旧尾部时，删除同一 `doc_hash` 下 `chunk_index >= M` 的残留。
+- 切分不出任何切片：删除旧文档并返回 `status=error`、`chunks=0`。
+- 旧版本清理失败（新版本已写入）：返回 `503`，`detail` 带 `status=partial_write` / `partial_write=true`。
+- 所有入口（`/ingest`、`/ingest/batch`、`/ingest/text`）使用同一 `content.strip()` 归一化后再计算 `doc_hash`。
 
 ### 4.3 查询
 
@@ -245,6 +253,8 @@
 - `test/test_embedding_service.py`：embedding 前缀与兼容客户端初始化测试。
 - `test/test_grounding.py`：grounding 请求/响应与新 metadata 测试。
 - `test/test_ingest_pipeline_version.py`：`force_update` 流水线版本快路径与 `pipeline_version` metadata 测试。
+- `test/test_ingest_dedupe.py`：同文档 in-flight 合并、串行化与锁回收测试。
+- `test/test_ingest_replacement.py`：空产出清理、收缩尾部裁剪、入口 hash 一致、旧 hash 集合精确删除、删除失败 503 测试。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
 - `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 - `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化缓存与测试环境隔离。
