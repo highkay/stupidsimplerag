@@ -157,14 +157,14 @@ async def _bounded_chunk_texts(
     filename: str,
     block_index: int,
     section_type: str,
-    header_text: str,
     chunk_text: str,
     chunk_size: int,
     chunk_overlap: int,
 ) -> List[str]:
     token_budget = get_embedding_input_token_budget()
-    full_text = f"{header_text}{chunk_text}"
-    token_count = await acount_embedding_input_tokens(full_text)
+    # The counted string must be exactly what gets embedded: the chunk text
+    # alone, with no metadata header prepended.
+    token_count = await acount_embedding_input_tokens(chunk_text)
     if token_count is None or token_count <= token_budget:
         return [chunk_text]
 
@@ -184,8 +184,7 @@ async def _bounded_chunk_texts(
 
     while pending:
         current_text, current_size, current_overlap = pending.popleft()
-        current_full_text = f"{header_text}{current_text}"
-        current_tokens = await acount_embedding_input_tokens(current_full_text)
+        current_tokens = await acount_embedding_input_tokens(current_text)
         if current_tokens is None or current_tokens <= token_budget:
             bounded.append(current_text)
             continue
@@ -560,20 +559,6 @@ async def process_file(
     doc_summary = (analysis.summary or "").strip()
     if not doc_summary:
         doc_summary = content.strip().replace("\n", " ")[:180]
-    header_text = (
-        f"Date: {meta_date}\n"
-        f"Summary: {doc_summary}\n"
-        f"Key Data: {analysis.table_narrative}\n"
-        f"Tags: {keywords_str}\n"
-        f"---\n"
-    )
-    logger.debug(
-        "Header prepared file=%s header_len=%d keywords=%s",
-        filename,
-        len(header_text),
-        keywords_str or "<empty>",
-    )
-
     blocks = _merge_chunkable_blocks(split_document_blocks(content))
     logger.debug(
         "Preprocessed file=%s into %d semantic blocks", filename, len(blocks)
@@ -611,7 +596,6 @@ async def process_file(
                 filename=filename,
                 block_index=block.block_index,
                 section_type=block.section_type,
-                header_text=header_text,
                 chunk_text=chunk_text,
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
@@ -622,7 +606,6 @@ async def process_file(
                     min_chunk_len = chunk_len
                 if chunk_len > max_chunk_len:
                     max_chunk_len = chunk_len
-                full_text = f"{header_text}{bounded_chunk_text}"
                 node_metadata = {
                     "filename": filename,
                     "date": meta_date,
@@ -645,7 +628,7 @@ async def process_file(
                     node_metadata["scope"] = scope
 
                 node = TextNode(
-                    text=full_text,
+                    text=bounded_chunk_text,
                     metadata=node_metadata,
                 )
                 # Embedding input should be the curated chunk text only; the

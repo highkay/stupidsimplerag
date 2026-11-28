@@ -170,4 +170,66 @@ async def test_process_file_excludes_metadata_from_embedding_content():
     assert nodes
     sample = nodes[0]
     assert sample.excluded_embed_metadata_keys == list(sample.metadata.keys())
-    assert sample.get_content(metadata_mode=MetadataMode.EMBED) == sample.text
+
+    embed_text = sample.get_content(metadata_mode=MetadataMode.EMBED)
+    assert embed_text == sample.text
+    assert embed_text == sample.metadata["original_text"]
+    for marker in ("Date:", "Summary:", "Key Data:", "Tags:"):
+        assert marker not in embed_text
+
+    expected_keys = {
+        "filename",
+        "date",
+        "date_numeric",
+        "doc_hash",
+        "doc_summary",
+        "keywords",
+        "keyword_list",
+        "original_text",
+        "section_type",
+        "section_order",
+        "block_index",
+        "chunk_index",
+        "heading_path",
+        "is_list_zone",
+        "is_qa_zone",
+    }
+    assert expected_keys <= set(sample.metadata)
+    assert sample.metadata["doc_summary"] == "元数据不应重复进入 embedding 内容。"
+    assert sample.metadata["keyword_list"] == ["元数据", "embedding"]
+    assert sample.metadata["date"] == "2026-05-10"
+
+
+@pytest.mark.asyncio
+async def test_embedding_budget_counts_exact_embedding_input(monkeypatch):
+    content = "# 标题\n\n正文第一段。\n\n正文第二段。"
+    counted: list[str] = []
+
+    async def fake_count(text: str) -> int:
+        counted.append(text)
+        return 1
+
+    with patch(
+        "app.ingest.analyze_document",
+        new=AsyncMock(
+            return_value=LLMAnalysis(
+                summary="预算计数应与 embedding 输入一致。",
+                table_narrative="表格摘要",
+                keywords=["预算"],
+            )
+        ),
+    ):
+        monkeypatch.setattr("app.ingest.acount_embedding_input_tokens", fake_count)
+        nodes = await process_file(
+            "embed-budget-consistency.md",
+            content,
+            ingest_date="2026-05-11",
+            doc_hash="embed-budget-consistency-hash",
+        )
+
+    assert nodes
+    embed_texts = [
+        node.get_content(metadata_mode=MetadataMode.EMBED) for node in nodes
+    ]
+    assert counted == embed_texts
+    assert all("Date:" not in text for text in counted)
