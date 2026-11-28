@@ -21,7 +21,7 @@
 
 3. 存储层
 - Qdrant 单集合（Dense: `text-dense`；Sparse: BM42）。
-- 自动创建 payload index：`date_numeric`、`doc_hash`、`scope`、`filename`。
+- 自动创建 payload index：`date_numeric`、`doc_hash`、`scope`、`filename`、`keyword_list`。已存在的索引原样保留（即使配置不同，如手工建的 `prefix: true`），创建失败只记 WARNING，不中断启动。
 
 4. 模型层
 - LLM/Embedding/Rerank 均走 OpenAI 兼容协议。
@@ -37,7 +37,7 @@
 - `app/main.py`
   - API 路由：`/health`、`/ingest`、`/ingest/batch`、`/ingest/text`、`/grounding/query`、`/chat`、`/chat/lod`、`/documents`。
   - UI 路由：`/`、`/ui/upload`、`/ui/upload/batch`、`/ui/chat`、`/ui/grounding`、`/ui/documents/manage`、`/ui/documents`。
-  - 关键行为：缓存键构造、重试策略、成功入库后缓存失效、`scope` 归一化、按 `(filename, scope)` 删除重建、同文档 in-flight ingest 合并/串行化、HTMX 入口。
+  - 关键行为：缓存键构造、重试策略、成功入库后缓存失效、`scope` 归一化、按 `(filename, scope)` 删除重建、同文档 in-flight ingest 合并/串行化、`force_update` 快路径（相同 `doc_hash` + 完整 chunk + 相同 `pipeline_version` 时跳过重算）、HTMX 入口。
 
 - `app/ingest.py`
   - `compute_doc_hash(content)`（SHA256）。
@@ -109,9 +109,12 @@
   "filename": "example.md",
   "doc_hash": "...",
   "scope": "reports/2025",
-  "error": null
+  "error": null,
+  "reused": false
 }
 ```
+
+`force_update=true` 时，若 `(filename, scope)` 下已存在相同 `doc_hash`、`chunk_index` 从 0 连续完整、且所有切片的 `pipeline_version` 都等于当前 `PIPELINE_VERSION`，则跳过 LLM 分析、切分、embedding 与删除，返回 `status=ok`、`reused=true`、`chunks=现有切片数`；旧数据缺 `pipeline_version` 或版本不一致时全量重算。
 
 ### 4.3 查询
 
@@ -178,7 +181,7 @@
 - `heading_path`
 - `is_list_zone`
 - `is_qa_zone`
-- `pipeline_version`
+- `pipeline_version`（当前 `PIPELINE_VERSION` 整数；`force_update` 快路径判定用）
 - `scope`（可选）
 
 补充：`_node_to_source()` 会从节点 metadata 显式回填 `scope` 到 `SourceItem.scope`；
@@ -244,6 +247,7 @@
 - `test/test_embedding_service.py`：embedding 前缀与兼容客户端初始化测试。
 - `test/test_grounding.py`：grounding 请求/响应与新 metadata 测试。
 - `test/test_grounding_regression.py`：生产回归 fixture（7 样本）的 tier 与缺失样本测试。
+- `test/test_ingest_pipeline_version.py`：`force_update` 流水线版本快路径与 `pipeline_version` metadata 测试。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
 - `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 - `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化缓存与测试环境隔离。

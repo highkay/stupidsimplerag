@@ -32,7 +32,7 @@ def _build_client() -> QdrantClient:
     port = int(os.getenv("QDRANT_PORT", "6333"))
     api_key = os.getenv("QDRANT_API_KEY") or None
     use_https = os.getenv("QDRANT_HTTPS", "false").lower() == "true"
-    timeout = float(os.getenv("QDRANT_CLIENT_TIMEOUT", "10"))
+    timeout = float(os.getenv("QDRANT_CLIENT_TIMEOUT", "60"))
     managed_url = os.getenv("QDRANT_URL")
 
     if managed_url:
@@ -78,6 +78,7 @@ def _reset_collection(client: QdrantClient, collection: str, dim: int) -> None:
         ("doc_hash", qmodels.PayloadSchemaType.KEYWORD),
         ("scope", qmodels.PayloadSchemaType.KEYWORD),
         ("filename", qmodels.PayloadSchemaType.KEYWORD),
+        ("keyword_list", qmodels.PayloadSchemaType.KEYWORD),
     ):
         try:
             client.create_payload_index(
@@ -85,8 +86,15 @@ def _reset_collection(client: QdrantClient, collection: str, dim: int) -> None:
                 field_name=field_name,
                 field_schema=field_schema,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Failed to create payload index field=%s collection=%s: %s",
+                field_name,
+                collection,
+                exc,
+            )
+        else:
+            logger.info("payload index created: %s", field_name)
     logger.info("Collection reset complete: %s", collection)
 
 

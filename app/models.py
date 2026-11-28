@@ -56,6 +56,11 @@ class IngestResponse(BaseModel):
     error: Optional[str] = None
     doc_hash: Optional[str] = None
     scope: Optional[str] = None
+    reused: bool = Field(
+        False,
+        description="True when force_update found an identical, complete, "
+        "same-pipeline-version document and skipped recomputation",
+    )
 
 
 class DocumentInfo(BaseModel):

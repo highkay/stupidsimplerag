@@ -104,6 +104,7 @@ uvicorn app.main:app --reload
 
 - 支持 `.md` / `.txt`
 - `force_update`（可选）：`true` 时先成功写入新版本，再按 `(filename, scope)` 删除旧 `doc_hash` 切片，避免分析或写入失败导致旧文档丢失
+- `force_update` 快路径：若 `(filename, scope)` 下已存在相同 `doc_hash`、`chunk_index` 从 0 连续完整、且所有切片的 `pipeline_version` 都等于当前 `PIPELINE_VERSION`，则跳过 LLM 分析、切分、embedding 与删除，直接返回 `status=ok`、`reused=true`、`chunks=现有切片数`；缺版本字段的旧数据或版本不一致仍全量重算
 - `scope`（可选）：逻辑命名空间，作为文档身份的一部分写入 metadata
 - 可选请求头 `X-File-Mtime`：支持 Unix 时间戳（秒/毫秒）或 ISO 时间，按 `APP_TIMEZONE`（或 `TZ`）归一为日期
 - 若无可解析 `X-File-Mtime` 且文件名无日期，默认使用应用时区当天日期（与 `/ingest/text` 一致）
@@ -214,6 +215,7 @@ curl -X POST http://localhost:8000/chat \
 1. 去重与幂等
 - `doc_hash = sha256(content)`。
 - 若同一 `scope` 内已存在相同 `doc_hash` 且未 `force_update`，入库返回 `status=skipped`。
+- `force_update` 在文档内容、切片完整性与 `pipeline_version` 全部匹配时返回 `status=ok`、`reused=true`，不重复调用 LLM 或 embedding；流水线变更时 bump `app/ingest.py` 的 `PIPELINE_VERSION` 即可让旧切片全量重算。
 - 节点 ID 使用 `md5(doc_hash + scope + chunk_idx)`，避免跨 scope 冲突。
 - `scope` 参与文档身份；同内容可在不同 scope 中并存。
 
@@ -307,7 +309,7 @@ curl -X POST http://localhost:8000/chat \
 2. `reset_qdrant.py`
 - 删除并重建集合（危险操作）。
 - 默认会交互确认；`-y` 跳过确认。
-- 重建后会创建 `date_numeric`、`doc_hash`、`scope`、`filename` payload index。
+- 重建后会创建 `date_numeric`、`doc_hash`、`scope`、`filename`、`keyword_list` payload index；创建失败只记 WARNING。
 
 3. `preload_models.py`
 - 提前下载 FastEmbed 稀疏模型到 `FASTEMBED_CACHE_PATH`。

@@ -7,7 +7,7 @@ import datetime
 import asyncio
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, List, Optional, Tuple
+from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -390,19 +390,26 @@ class OpenAICompatibleEmbedding(BaseEmbedding):
                 embeddings.append(single_data[0]["embedding"])
         return embeddings
 
-    async def _aembedding_request(self, inputs: List[str]) -> List[List[float]]:
+    async def _aembedding_batch(self, batch: List[str]) -> List[List[float]]:
+        data = await self._asend_embedding_request(batch)
+        if len(data) == len(batch):
+            return [item["embedding"] for item in data]
         embeddings: List[List[float]] = []
-        for batch in self._iter_input_batches(inputs):
-            data = await self._asend_embedding_request(batch)
-            if len(data) == len(batch):
-                embeddings.extend(item["embedding"] for item in data)
-                continue
-            for text in batch:
-                single_data = await self._asend_embedding_request([text])
-                if not single_data:
-                    raise ValueError("Embedding API returned empty response for single input")
-                embeddings.append(single_data[0]["embedding"])
+        for text in batch:
+            single_data = await self._asend_embedding_request([text])
+            if not single_data:
+                raise ValueError("Embedding API returned empty response for single input")
+            embeddings.append(single_data[0]["embedding"])
         return embeddings
+
+    async def _aembedding_request(self, inputs: List[str]) -> List[List[float]]:
+        # Dispatch every sub-batch concurrently; the request semaphore caps
+        # in-flight calls at EMBEDDING_CONCURRENCY. gather keeps result order
+        # aligned with the input order regardless of completion order.
+        batch_results = await asyncio.gather(
+            *(self._aembedding_batch(batch) for batch in self._iter_input_batches(inputs))
+        )
+        return [embedding for batch in batch_results for embedding in batch]
 
     def _get_query_embedding(self, query: str) -> List[float]:
         return self._embedding_request([self._prepare_query_input(query)])[0]
@@ -1197,40 +1204,58 @@ def _ensure_hybrid_collection(
     _ensure_payload_indexes(client, collection_name)
 
 
+_PAYLOAD_INDEX_SPECS: Tuple[Tuple[str, qdrant_models.PayloadSchemaType], ...] = (
+    ("date_numeric", qdrant_models.PayloadSchemaType.INTEGER),
+    ("doc_hash", qdrant_models.PayloadSchemaType.KEYWORD),
+    ("scope", qdrant_models.PayloadSchemaType.KEYWORD),
+    ("filename", qdrant_models.PayloadSchemaType.KEYWORD),
+    ("keyword_list", qdrant_models.PayloadSchemaType.KEYWORD),
+)
+
+
 def _ensure_payload_indexes(client: QdrantClient, collection_name: str) -> None:
-    """Create payload indexes used by filters (idempotent if they already exist)."""
+    """Create missing payload indexes, never modifying existing ones.
+
+    Existing indexes are kept as-is even when their config differs from the
+    declared one (production ``filename`` is a manually built ``prefix: true``
+    index).  Failures are logged instead of being swallowed so a broken index
+    setup is visible, but they never abort startup.
+    """
     try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="date_numeric",
-            field_schema=qdrant_models.PayloadSchemaType.INTEGER,
+        collection_info = client.get_collection(collection_name)
+    except Exception as exc:
+        logger.warning(
+            "Unable to list payload indexes collection=%s: %s; skipping index creation "
+            "to avoid replacing existing indexes",
+            collection_name,
+            exc,
         )
-    except Exception:
-        pass
-    try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="doc_hash",
-            field_schema=qdrant_models.PayloadSchemaType.KEYWORD,
-        )
-    except Exception:
-        pass
-    try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="scope",
-            field_schema=qdrant_models.PayloadSchemaType.KEYWORD,
-        )
-    except Exception:
-        pass
-    try:
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name="filename",
-            field_schema=qdrant_models.PayloadSchemaType.KEYWORD,
-        )
-    except Exception:
-        pass
+        return
+
+    existing_fields = set(getattr(collection_info, "payload_schema", None) or {})
+    for field_name, field_schema in _PAYLOAD_INDEX_SPECS:
+        if field_name in existing_fields:
+            logger.info(
+                "payload index present: %s collection=%s", field_name, collection_name
+            )
+            continue
+        try:
+            client.create_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
+                field_schema=field_schema,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to create payload index field=%s collection=%s: %s",
+                field_name,
+                collection_name,
+                exc,
+            )
+        else:
+            logger.info(
+                "payload index created: %s collection=%s", field_name, collection_name
+            )
 
 
 def _append_port_if_missing(raw_url: str, default_port: int) -> str:
@@ -1908,6 +1933,78 @@ class TimeDecayPostprocessor(BaseNodePostprocessor):
         return nodes
 
 
+class DocPipelineState(NamedTuple):
+    """Snapshot of the chunks stored for one ``(filename, scope)`` document."""
+
+    doc_hashes: set[str]
+    chunk_indices: set[int]
+    pipeline_versions: set[Any]
+
+    @property
+    def complete(self) -> bool:
+        return _chunk_indices_are_complete(self.chunk_indices)
+
+
+def _chunk_indices_are_complete(chunk_indices: set[int]) -> bool:
+    if not chunk_indices:
+        return False
+    return min(chunk_indices) == 0 and len(chunk_indices) == max(chunk_indices) + 1
+
+
+async def get_doc_pipeline_state(
+    filename: str, scope: Optional[str] = None
+) -> Optional[DocPipelineState]:
+    """Return identity, chunk indices, and pipeline versions for a scoped filename.
+
+    ``None`` means the document is absent or the lookup failed; callers then
+    take the normal recompute path.
+    """
+    if not filename:
+        return None
+
+    try:
+        collection = _get_collection_name()
+        if not collection:
+            return None
+
+        client = _get_async_client()
+        flt = _build_scoped_filter(filename=filename, scope=scope)
+        doc_hashes: set[str] = set()
+        chunk_indices: set[int] = set()
+        pipeline_versions: set[Any] = set()
+        offset = None
+        while True:
+            points, next_offset = await client.scroll(
+                collection_name=collection,
+                scroll_filter=flt,
+                with_payload=["doc_hash", "chunk_index", "pipeline_version"],
+                with_vectors=False,
+                limit=256,
+                offset=offset,
+            )
+            for point in points:
+                payload = point.payload or {}
+                doc_hashes.add(payload.get("doc_hash"))
+                chunk_index = payload.get("chunk_index")
+                if isinstance(chunk_index, int):
+                    chunk_indices.add(chunk_index)
+                pipeline_versions.add(payload.get("pipeline_version"))
+            if not points or next_offset is None:
+                break
+            offset = next_offset
+        if not chunk_indices:
+            return None
+        return DocPipelineState(doc_hashes, chunk_indices, pipeline_versions)
+    except Exception as exc:
+        logger.warning(
+            "get_doc_pipeline_state check failed filename=%s scope=%s: %s",
+            filename,
+            scope,
+            exc,
+        )
+        return None
+
+
 async def adoc_exists(doc_hash: str, scope: Optional[str] = None) -> bool:
     """Return True if collection already has a payload with the given doc_hash (async)."""
     if not doc_hash:
@@ -1942,7 +2039,7 @@ async def adoc_exists(doc_hash: str, scope: Optional[str] = None) -> bool:
             offset = next_offset
         if not chunk_indices:
             return False
-        if len(chunk_indices) != max(chunk_indices) + 1 or min(chunk_indices) != 0:
+        if not _chunk_indices_are_complete(chunk_indices):
             logger.warning(
                 "doc_hash=%s scope=%s exists but incomplete (%d of %d chunks); re-ingesting to heal",
                 doc_hash,

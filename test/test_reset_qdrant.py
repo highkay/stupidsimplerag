@@ -29,4 +29,5 @@ def test_reset_collection_creates_runtime_payload_indexes():
         ("doc_hash", qmodels.PayloadSchemaType.KEYWORD),
         ("scope", qmodels.PayloadSchemaType.KEYWORD),
         ("filename", qmodels.PayloadSchemaType.KEYWORD),
+        ("keyword_list", qmodels.PayloadSchemaType.KEYWORD),
     ]

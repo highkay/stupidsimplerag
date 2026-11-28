@@ -25,6 +25,7 @@ async def test_identical_ingest_requests_join_same_inflight_work():
             [TextNode(text=content, metadata={"filename": filename})],
             False,
             doc_hash or "missing-hash",
+            None,
         )
 
     with patch("app.main._process_and_insert_content", new=AsyncMock(side_effect=fake_inner)) as mock_inner:
@@ -79,6 +80,7 @@ async def test_same_document_different_content_is_serialized():
             [TextNode(text=content, metadata={"filename": filename})],
             False,
             doc_hash or "missing-hash",
+            None,
         )
 
     with patch("app.main._process_and_insert_content", new=AsyncMock(side_effect=fake_inner)):
