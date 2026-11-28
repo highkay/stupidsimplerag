@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from app import openai_utils
 
@@ -15,6 +16,78 @@ class _FakeDelegate:
         if isinstance(self._result, Exception):
             raise self._result
         return self._result
+
+
+class _FakeAsyncDelegate:
+    def __init__(self, result):
+        self._result = result
+        self.complete_calls = 0
+
+    async def acomplete(self, *args, **kwargs):
+        self.complete_calls += 1
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+class _StrictPayload(BaseModel):
+    answer: int
+
+
+def _invalid_strict_payload(_result):
+    # A well-formed JSON body with the wrong schema: pydantic raises
+    # ValidationError, which no other deployment can fix.
+    return _StrictPayload.model_validate({"answer": "not-an-int"})
+
+
+def _record_sync_router_calls(runtime):
+    calls = []
+    acquire_sync = runtime.acquire_sync
+    release_failure_sync = runtime.release_failure_sync
+    release_success_sync = runtime.release_success_sync
+
+    def _acquire(purpose, exclude=None):
+        lease = acquire_sync(purpose, exclude=exclude)
+        calls.append(("acquire", lease.deployment_name))
+        return lease
+
+    def _release_failure(lease, latency_s, exc):
+        calls.append(("release_failure", lease.deployment_name))
+        return release_failure_sync(lease, latency_s, exc)
+
+    def _release_success(lease, latency_s):
+        calls.append(("release_success", lease.deployment_name))
+        return release_success_sync(lease, latency_s)
+
+    runtime.acquire_sync = _acquire
+    runtime.release_failure_sync = _release_failure
+    runtime.release_success_sync = _release_success
+    return calls
+
+
+def _record_async_router_calls(runtime):
+    calls = []
+    acquire = runtime.acquire
+    release_failure = runtime.release_failure
+    release_success = runtime.release_success
+
+    async def _acquire(purpose, exclude=None):
+        lease = await acquire(purpose, exclude=exclude)
+        calls.append(("acquire", lease.deployment_name))
+        return lease
+
+    async def _release_failure(lease, latency_s, exc):
+        calls.append(("release_failure", lease.deployment_name))
+        return await release_failure(lease, latency_s, exc)
+
+    async def _release_success(lease, latency_s):
+        calls.append(("release_success", lease.deployment_name))
+        return await release_success(lease, latency_s)
+
+    runtime.acquire = _acquire
+    runtime.release_failure = _release_failure
+    runtime.release_success = _release_success
+    return calls
 
 
 def _build_routed_llm(monkeypatch, deployments, purpose="chat", content_validator=None):
@@ -474,23 +547,88 @@ def test_route_sync_fails_over_on_malformed_sdk_error(monkeypatch):
     assert runtime._deployment_states["chat-primary"].retryable_failures == 1
 
 
-def test_route_sync_does_not_fail_over_on_permanent_error(monkeypatch):
+def test_route_sync_fails_over_on_permanent_error_after_quarantine(monkeypatch):
     monkeypatch.setattr(openai_utils.random, "random", lambda: 0.0)
     llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
     err = _status_error(403, "Authorization failed")
-    llm._delegates_by_name["chat-primary"] = _FakeDelegate(err)
+    primary = _FakeDelegate(err)
     secondary = _FakeDelegate(SimpleNamespace(text="ok"))
+    llm._delegates_by_name["chat-primary"] = primary
     llm._delegates_by_name["chat-secondary"] = secondary
+    calls = _record_sync_router_calls(runtime)
 
-    with pytest.raises(openai_utils.APIStatusError):
-        llm.complete("prompt")
+    result = llm.complete("prompt")
 
-    assert secondary.complete_calls == 0
+    assert result.text == "ok"
+    assert primary.complete_calls == 1
+    assert secondary.complete_calls == 1
+    assert calls == [
+        ("acquire", "chat-primary"),
+        ("release_failure", "chat-primary"),
+        ("acquire", "chat-secondary"),
+        ("release_success", "chat-secondary"),
+    ]
     state = runtime._deployment_states["chat-primary"]
     assert state.circuit_state == "open"
+    assert state.total_failures == 1
     # Quarantine floor: with jitter pinned to 0 the cooldown is exactly 300s.
     import time as _time
     assert state.opened_until - _time.monotonic() >= 299.0
+
+
+def test_route_sync_non_retryable_validation_error_does_not_fail_over(monkeypatch):
+    llm, runtime = _build_routed_llm(
+        monkeypatch,
+        _two_chat_deployments(),
+        content_validator=_invalid_strict_payload,
+    )
+    primary = _FakeDelegate(SimpleNamespace(text='{"answer": 1}'))
+    secondary = _FakeDelegate(SimpleNamespace(text='{"answer": 2}'))
+    llm._delegates_by_name["chat-primary"] = primary
+    llm._delegates_by_name["chat-secondary"] = secondary
+    calls = _record_sync_router_calls(runtime)
+
+    with pytest.raises(ValidationError):
+        llm.complete("prompt")
+
+    assert primary.complete_calls == 1
+    assert secondary.complete_calls == 0
+    assert calls == [
+        ("acquire", "chat-primary"),
+        ("release_failure", "chat-primary"),
+    ]
+    assert runtime._deployment_states["chat-primary"].total_failures == 1
+    assert runtime._deployment_states["chat-secondary"].total_failures == 0
+
+
+def test_route_sync_retryable_validation_error_fails_over(monkeypatch):
+    def _retryable_validator(_result):
+        raise openai_utils.EmptyLLMResponseError("analysis has no usable content")
+
+    llm, runtime = _build_routed_llm(
+        monkeypatch,
+        _two_chat_deployments(),
+        content_validator=_retryable_validator,
+    )
+    primary = _FakeDelegate(SimpleNamespace(text='{"answer": 1}'))
+    secondary = _FakeDelegate(SimpleNamespace(text='{"answer": 2}'))
+    llm._delegates_by_name["chat-primary"] = primary
+    llm._delegates_by_name["chat-secondary"] = secondary
+    calls = _record_sync_router_calls(runtime)
+
+    with pytest.raises(openai_utils.EmptyLLMResponseError):
+        llm.complete("prompt")
+
+    assert primary.complete_calls == 1
+    assert secondary.complete_calls == 1
+    assert calls == [
+        ("acquire", "chat-primary"),
+        ("release_failure", "chat-primary"),
+        ("acquire", "chat-secondary"),
+        ("release_failure", "chat-secondary"),
+    ]
+    for name in ("chat-primary", "chat-secondary"):
+        assert runtime._deployment_states[name].retryable_failures == 1
 
 
 def test_permanent_failure_quarantines_and_preserves_ewma(monkeypatch):
@@ -603,6 +741,95 @@ def test_half_open_non_retryable_failure_reopens_circuit():
     assert state.opened_until > 0
 
 
+
+
+@pytest.mark.asyncio
+async def test_route_async_fails_over_on_permanent_error_after_quarantine(monkeypatch):
+    monkeypatch.setattr(openai_utils.random, "random", lambda: 0.0)
+    llm, runtime = _build_routed_llm(monkeypatch, _two_chat_deployments())
+    err = _status_error(403, "Authorization failed")
+    primary = _FakeAsyncDelegate(err)
+    secondary = _FakeAsyncDelegate(SimpleNamespace(text="ok"))
+    llm._delegates_by_name["chat-primary"] = primary
+    llm._delegates_by_name["chat-secondary"] = secondary
+    calls = _record_async_router_calls(runtime)
+
+    result = await llm.acomplete("prompt")
+
+    assert result.text == "ok"
+    assert primary.complete_calls == 1
+    assert secondary.complete_calls == 1
+    assert calls == [
+        ("acquire", "chat-primary"),
+        ("release_failure", "chat-primary"),
+        ("acquire", "chat-secondary"),
+        ("release_success", "chat-secondary"),
+    ]
+    assert runtime._deployment_states["chat-primary"].circuit_state == "open"
+
+
+@pytest.mark.asyncio
+async def test_route_async_non_retryable_validation_error_does_not_fail_over(monkeypatch):
+    llm, runtime = _build_routed_llm(
+        monkeypatch,
+        _two_chat_deployments(),
+        content_validator=_invalid_strict_payload,
+    )
+    primary = _FakeAsyncDelegate(SimpleNamespace(text='{"answer": 1}'))
+    secondary = _FakeAsyncDelegate(SimpleNamespace(text='{"answer": 2}'))
+    llm._delegates_by_name["chat-primary"] = primary
+    llm._delegates_by_name["chat-secondary"] = secondary
+    calls = _record_async_router_calls(runtime)
+
+    with pytest.raises(ValidationError):
+        await llm.acomplete("prompt")
+
+    assert primary.complete_calls == 1
+    assert secondary.complete_calls == 0
+    assert calls == [
+        ("acquire", "chat-primary"),
+        ("release_failure", "chat-primary"),
+    ]
+    assert runtime._deployment_states["chat-secondary"].total_failures == 0
+
+
+def test_single_model_pool_warns_failover_disabled(monkeypatch):
+    _reset_env_router(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "model-alone")
+    warnings = []
+
+    def _fake_warning(message, *args, **kwargs):
+        warnings.append(message % args if args else str(message))
+
+    monkeypatch.setattr(openai_utils.logger, "warning", _fake_warning)
+
+    config = openai_utils._build_env_router_config()
+
+    assert config.pools["chat"].retry_budget == 0
+    assert config.pools["ingest"].retry_budget == 0
+    assert "failover disabled (retry_budget=0) pool=chat" in warnings
+    assert "failover disabled (retry_budget=0) pool=ingest" in warnings
+
+
+def test_multi_model_pool_does_not_warn_failover_disabled(monkeypatch):
+    _reset_env_router(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "model-a,model-b")
+    warnings = []
+    monkeypatch.setattr(
+        openai_utils.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(
+            message % args if args else str(message)
+        ),
+    )
+
+    config = openai_utils._build_env_router_config()
+
+    assert config.pools["chat"].retry_budget == 1
+    assert config.pools["ingest"].retry_budget == 1
+    assert not any("failover disabled" in message for message in warnings)
 
 
 def test_route_sync_failover_acquire_failure_surfaces_original_error(monkeypatch):

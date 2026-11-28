@@ -227,7 +227,7 @@ curl -X POST http://localhost:8000/chat \
 - `TimeDecayPostprocessor`
 - `APIReranker`（可跳过）
 
-`keywords_any` / `keywords_all` 会在 Qdrant 侧对 `keyword_list` 生成前置过滤（`IN`→MatchAny、逐关键词 `EQ` 并集），避免命中切片因 top-k 截断被丢弃；`KeywordFilterPostprocessor` 仍保留在链上作为别名/大小写/scope/filename 标记匹配的兜底。Rerank HTTP 重试采用带抖动的指数退避（`RERANK_RETRY_BACKOFF * 2**(attempt-1) + uniform(0,1)`，上限 `RERANK_RETRY_BACKOFF * 4`）。
+`keywords_any` / `keywords_all` 会在 Qdrant 侧对 `keyword_list` 生成前置过滤（`IN`→MatchAny、逐关键词 `EQ` 并集），避免命中切片因 top-k 截断被丢弃；`KeywordFilterPostprocessor` 仍保留在链上作为别名/大小写/scope/filename 标记匹配的兜底。Rerank 重试采用带抖动的指数退避（`RERANK_RETRY_BACKOFF * 2**(attempt-1) + uniform(0,1)`，上限 `RERANK_RETRY_BACKOFF * 4`），且只对网络传输错误与 HTTP 429/5xx 重试；400/401/404/422 等客户端错误直接降级到检索顺序。
 
 3. Rerank 协议兼容
 - `RERANK_API_URL` 包含 `/rerank`：按 rerank endpoint 协议调用。
@@ -433,7 +433,9 @@ LLM_ROUTER_STATS_INTERVAL=8
 
 错误处理语义（2026-10-24 起）：
 
-- 可重试错误（超时、连接错误、429、5xx、空/畸形响应）会在 retry budget 内**自动换其它 deployment 重试**；不可重试错误（4xx 配置/鉴权）立即抛出。
+- 可重试错误（超时、连接错误、429、5xx、空/畸形响应）会在 retry budget 内**自动换其它 deployment 重试**；永久性错误（401/402/403，或 400/404/422 命中永久 token）同样会在 retry budget 内先换 deployment，全部耗尽后才对外抛出；其余不可重试错误立即抛出。
+- 内容校验失败只在异常本身可重试（空响应、JSON 解析失败等）时换 deployment；不可重试的 schema 校验错误（如 pydantic `ValidationError`）立即抛出，不再污染其余 deployment 的失败计数。
+- 单模型池的 `retry_budget` 为 0，启动时输出 `failover disabled (retry_budget=0) pool=<purpose>` WARNING。
 - 永久性故障（401/402/403，或 400/404/422 且报文命中 “no provider / does not exist / insufficient / authorization failed” 等）会把该 deployment 隔离（quarantine）至少 5 分钟，且其快速失败不会拉低选型 EWMA（避免坏渠道反而被优先选中）。
 - 熔断器除“连续失败阈值”外还有失败率信号：失败得分按 `score = score*0.8 + 1` 累积、成功按 `score*0.8` 衰减，`score >= 2.5` 即熔断（约对应 50% 以上失败率）。
 - 熔断冷却时间带 ±20% jitter；上游返回 `Retry-After` 时取 `max(cooldown_s, Retry-After)`（上限 300s）。

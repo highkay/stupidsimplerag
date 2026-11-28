@@ -160,6 +160,18 @@ def _forbidden_error():
     )
 
 
+def _upstream_status_error(status: int, message: str):
+    import httpx as _httpx
+    from openai import APIStatusError
+
+    request = _httpx.Request("POST", "http://gateway.example.com/v1/chat/completions")
+    return APIStatusError(
+        message=message,
+        response=_httpx.Response(status, request=request),
+        body=None,
+    )
+
+
 def test_chat_returns_503_with_retry_after_on_upstream_429(client):
     class RateLimitedEngine:
         async def aquery(self, query):
@@ -181,6 +193,28 @@ def test_chat_returns_502_on_permanent_upstream_error(client):
         response = client.post("/chat", json={"query": "unique-403-q"})
 
     assert response.status_code == 502
+
+
+def test_chat_returns_502_on_non_permanent_upstream_4xx(client):
+    """D24: a 404 whose message matches no permanent token is a config fault,
+    not a server error, so it must map to 502 instead of a raw 500."""
+
+    class NotFoundEngine:
+        async def aquery(self, query):
+            raise _upstream_status_error(404, "no such route")
+
+    with patch("app.main.get_query_engine", return_value=NotFoundEngine()):
+        response = client.post("/chat", json={"query": "unique-404-contract-q"})
+
+    assert response.status_code == 502
+
+
+def test_llm_upstream_http_exception_maps_non_permanent_4xx_to_502():
+    for status in (400, 404, 422):
+        mapped = main_module._llm_upstream_http_exception(
+            _upstream_status_error(status, "payload rejected")
+        )
+        assert mapped.status_code == 502
 
 
 def test_chat_lod_returns_502_on_permanent_upstream_error(client):

@@ -29,13 +29,14 @@ from llama_index.vector_stores.qdrant.base import (
     DEFAULT_SPARSE_VECTOR_NAME_OLD,
 )
 from llama_index.vector_stores.qdrant.utils import fastembed_sparse_encoder
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 from qdrant_client import QdrantClient, AsyncQdrantClient
 from qdrant_client.http import models as qdrant_models
 from qdrant_client.http.exceptions import UnexpectedResponse
 from tenacity import (
     RetryCallState,
     retry,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential_jitter,
 )
@@ -806,12 +807,28 @@ class APIReranker(BaseNodePostprocessor):
         self, nodes: List[NodeWithScore], query_bundle: QueryBundle
     ) -> List[NodeWithScore]:
         messages = self._build_messages(query_bundle.query_str, nodes)
-        try:
-            response = self._client.chat.completions.create(
+
+        @retry(
+            reraise=True,
+            stop=stop_after_attempt(RERANK_MAX_RETRIES),
+            wait=wait_exponential_jitter(
+                initial=RERANK_RETRY_BACKOFF,
+                max=RERANK_RETRY_BACKOFF * 4,
+                exp_base=2,
+                jitter=1.0,
+            ),
+            retry=retry_if_exception(self._should_retry_rerank_error),
+            before_sleep=_log_rerank_retry,
+        )
+        def _create_rerank_completion():
+            return self._client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 temperature=0.0,
             )
+
+        try:
+            response = _create_rerank_completion()
         except Exception as exc:
             self._degraded = True
             logger.warning(
@@ -931,12 +948,28 @@ class APIReranker(BaseNodePostprocessor):
         self, nodes: List[NodeWithScore], query_bundle: QueryBundle
     ) -> List[NodeWithScore]:
         messages = self._build_messages(query_bundle.query_str, nodes)
-        try:
-            response = await self._aclient.chat.completions.create(
+
+        @retry(
+            reraise=True,
+            stop=stop_after_attempt(RERANK_MAX_RETRIES),
+            wait=wait_exponential_jitter(
+                initial=RERANK_RETRY_BACKOFF,
+                max=RERANK_RETRY_BACKOFF * 4,
+                exp_base=2,
+                jitter=1.0,
+            ),
+            retry=retry_if_exception(self._should_retry_rerank_error),
+            before_sleep=_log_rerank_retry,
+        )
+        async def _acreate_rerank_completion():
+            return await self._aclient.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 temperature=0.0,
             )
+
+        try:
+            response = await _acreate_rerank_completion()
         except Exception as exc:
             self._degraded = True
             logger.warning(
@@ -949,6 +982,26 @@ class APIReranker(BaseNodePostprocessor):
 
         results = self._parse_rerank_response(response, len(nodes))
         return self._apply_results(nodes, results)
+
+    @staticmethod
+    def _should_retry_rerank_error(exc: BaseException) -> bool:
+        """Retry only transport failures and HTTP 429/5xx.
+
+        Client errors (400/401/404/422, ...) are configuration or payload
+        faults; retrying them only multiplies latency before the degraded
+        fallback.
+        """
+        if isinstance(exc, (httpx.TransportError, APIConnectionError, asyncio.TimeoutError)):
+            return True
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            return False
+        return code == 429 or 500 <= code < 600
 
     @retry(
         reraise=True,
@@ -963,6 +1016,7 @@ class APIReranker(BaseNodePostprocessor):
             exp_base=2,
             jitter=1.0,
         ),
+        retry=retry_if_exception(_should_retry_rerank_error.__func__),
         before_sleep=_log_rerank_retry,
     )
     async def _aperform_rerank_request(self, payload: dict, headers: dict) -> dict:
@@ -980,6 +1034,7 @@ class APIReranker(BaseNodePostprocessor):
             exp_base=2,
             jitter=1.0,
         ),
+        retry=retry_if_exception(_should_retry_rerank_error.__func__),
         before_sleep=_log_rerank_retry,
     )
     def _perform_rerank_request(self, payload: dict, headers: dict) -> dict:

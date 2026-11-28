@@ -281,6 +281,8 @@ def _build_env_router_config() -> LLMRouterConfig:
 
         pool_max = max(1, min(int(defaults["max_inflight"]), len(deployment_names)))
         retry_budget = min(int(defaults["retry_budget"]), max(len(deployment_names) - 1, 0))
+        if retry_budget == 0:
+            logger.warning("failover disabled (retry_budget=0) pool=%s", purpose)
         pools[purpose] = LLMPoolConfig(
             deployments=deployment_names,
             max_inflight=pool_max,
@@ -1002,7 +1004,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
                     )
                 if isinstance(exc, Exception):
                     errors.append(exc)
-                    if _is_retryable_exception(exc):
+                    if _is_retryable_exception(exc) or _is_permanent_exception(exc):
                         continue
                 raise
             else:
@@ -1030,7 +1032,9 @@ class GatewayRoutedLLM(LlamaOpenAI):
                     if not isinstance(content_error, Exception):
                         raise content_error
                     errors.append(content_error)
-                    continue
+                    if _is_retryable_exception(content_error):
+                        continue
+                    raise content_error
                 await self._router.release_success(lease, time.perf_counter() - started)
                 return result
         raise errors[-1] if errors else RuntimeError("llm router request failed")
@@ -1067,7 +1071,7 @@ class GatewayRoutedLLM(LlamaOpenAI):
                     )
                 if isinstance(exc, Exception):
                     errors.append(exc)
-                    if _is_retryable_exception(exc):
+                    if _is_retryable_exception(exc) or _is_permanent_exception(exc):
                         continue
                 raise
             else:
@@ -1095,7 +1099,9 @@ class GatewayRoutedLLM(LlamaOpenAI):
                     if not isinstance(content_error, Exception):
                         raise content_error
                     errors.append(content_error)
-                    continue
+                    if _is_retryable_exception(content_error):
+                        continue
+                    raise content_error
                 self._router.release_success_sync(lease, time.perf_counter() - started)
                 return result
         raise errors[-1] if errors else RuntimeError("llm router request failed")

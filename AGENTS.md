@@ -46,7 +46,7 @@
 
 - `app/core.py`
   - Embedding 封装（OpenAI 原生 + fallback 到兼容 REST）。
-  - `APIReranker`（双协议 + 重试 + 同步/异步）。
+  - `APIReranker`（双协议 + 重试 + 同步/异步）：仅网络错误与 429/5xx 重试，4xx 直接降级。
   - `get_query_engine()`：统一组装过滤器与后处理器链。
   - Qdrant 文档管理：`adoc_exists`、`delete_nodes_by_filename`、`list_all_documents`。
   - 独立 grounding 查询：单文档 chunks 拉取、候选项命中分类、可选 rerank 精排。
@@ -61,6 +61,7 @@
   - API key/base 分派逻辑。
   - `LLM_MODEL` 是唯一可用模型来源；`CHAT_LLM_MODEL` / `INGEST_LLM_MODEL` 只能从中选择子集和顺序。
   - `build_llm()` / `GatewayRoutedLLM` 会从环境自动生成 `chat` / `ingest` purpose 分池，支持 least-inflight、熔断，以及内部 scheduler（全局并发预算 / 预留槽位 / 自适应 pool limit）。
+  - failover 语义：可重试错误与永久性错误都在 retry budget 内换 deployment；内容校验只在异常可重试时换 deployment。单模型池 `retry_budget=0` 启动时输出 WARNING。
 
 - `app/utils.py`
   - 文件名日期提取：时间戳、`YYYYMMDD`、`MMDD`、两位年份兜底。
