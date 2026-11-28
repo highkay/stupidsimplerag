@@ -1280,7 +1280,6 @@ def _append_port_if_missing(raw_url: str, default_port: int) -> str:
 
 
 def _build_qdrant_store() -> QdrantVectorStore:
-    global _QDRANT_CLIENT_CACHE, _QDRANT_ASYNC_CLIENT_CACHE
     host = os.getenv("QDRANT_HOST", "qdrant")
     port = int(os.getenv("QDRANT_PORT", "6333"))
     collection = os.getenv("COLLECTION_NAME", "financial_reports")
@@ -1290,6 +1289,9 @@ def _build_qdrant_store() -> QdrantVectorStore:
     client_timeout = float(os.getenv("QDRANT_CLIENT_TIMEOUT", "60"))
 
     def _create_store(q_client: QdrantClient, q_aclient: AsyncQdrantClient) -> QdrantVectorStore:
+        # Both caches are module-level; without this declaration the assignments
+        # below would create locals and the module caches would stay None.
+        global _QDRANT_CLIENT_CACHE, _QDRANT_ASYNC_CLIENT_CACHE
         _QDRANT_CLIENT_CACHE = q_client
         _QDRANT_ASYNC_CLIENT_CACHE = q_aclient
         if logger.isEnabledFor(logging.INFO):
