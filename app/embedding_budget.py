@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from typing import Optional
@@ -66,6 +67,8 @@ class EmbeddingTokenCounter:
                 return len(ids)
             raise ValueError("tokenize response missing tokens/ids list")
         except ValueError as exc:
+            # Malformed payload means the endpoint does not speak the protocol we
+            # expect; treat it as a durable capability miss.
             self._supported = False
             logger.debug(
                 "Embedding tokenize probe unavailable url=%s error=%s",
@@ -75,9 +78,10 @@ class EmbeddingTokenCounter:
             return None
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code if exc.response is not None else None
-            # Treat capability errors as durable; allow transient server/client
-            # issues to retry on the next chunk instead of disabling budget checks.
-            self._supported = False if status_code in {404, 405, 501} else None
+            # Only capability errors are durable; timeouts, 5xx and other
+            # failures stay retryable so the next chunk probes again.
+            if status_code in {404, 405, 501}:
+                self._supported = False
             logger.debug(
                 "Embedding tokenize probe unavailable url=%s status=%s error=%s",
                 self._tokenize_url,
@@ -86,13 +90,19 @@ class EmbeddingTokenCounter:
             )
             return None
         except httpx.HTTPError as exc:
-            self._supported = None
+            # Timeouts and transport failures are transient: leave the probe
+            # state untouched so the next chunk retries instead of disabling
+            # budget checks for the rest of the process.
             logger.debug(
                 "Embedding tokenize probe unavailable url=%s error=%s",
                 self._tokenize_url,
                 exc,
             )
             return None
+
+    async def acount(self, text: str) -> Optional[int]:
+        """Async wrapper that keeps the blocking httpx probe off the event loop."""
+        return await asyncio.to_thread(self.count, text)
 
 
 def _build_counter() -> EmbeddingTokenCounter:
@@ -114,6 +124,10 @@ _TOKEN_COUNTER = _build_counter()
 
 def count_embedding_input_tokens(text: str) -> Optional[int]:
     return _TOKEN_COUNTER.count(text)
+
+
+async def acount_embedding_input_tokens(text: str) -> Optional[int]:
+    return await _TOKEN_COUNTER.acount(text)
 
 
 def get_embedding_input_token_budget() -> int:

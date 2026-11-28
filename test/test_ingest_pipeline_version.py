@@ -64,7 +64,7 @@ def test_force_update_reuses_complete_versioned_document(client):
 def test_force_update_recomputes_when_existing_chunks_have_no_pipeline_version(
     client, monkeypatch
 ):
-    monkeypatch.setattr("app.ingest.count_embedding_input_tokens", lambda _text: None)
+    monkeypatch.setattr("app.ingest.acount_embedding_input_tokens", AsyncMock(return_value=None))
     content = "legacy document body"
     doc_hash = compute_doc_hash(content)
     state = _pipeline_state(
@@ -97,7 +97,7 @@ def test_force_update_recomputes_when_existing_chunks_have_no_pipeline_version(
 
 
 def test_force_update_recomputes_when_chunk_indices_have_gap(client, monkeypatch):
-    monkeypatch.setattr("app.ingest.count_embedding_input_tokens", lambda _text: None)
+    monkeypatch.setattr("app.ingest.acount_embedding_input_tokens", AsyncMock(return_value=None))
     content = "incomplete chunk set"
     doc_hash = compute_doc_hash(content)
     state = _pipeline_state(
@@ -131,7 +131,7 @@ def test_force_update_recomputes_when_chunk_indices_have_gap(client, monkeypatch
 def test_force_update_recomputes_and_prunes_when_doc_hash_differs(
     client, monkeypatch
 ):
-    monkeypatch.setattr("app.ingest.count_embedding_input_tokens", lambda _text: None)
+    monkeypatch.setattr("app.ingest.acount_embedding_input_tokens", AsyncMock(return_value=None))
     content = "changed document body"
     doc_hash = compute_doc_hash(content)
     state = _pipeline_state(
@@ -169,7 +169,7 @@ def test_ingest_response_reused_defaults_false():
 
 @pytest.mark.asyncio
 async def test_process_file_writes_pipeline_version(monkeypatch):
-    monkeypatch.setattr("app.ingest.count_embedding_input_tokens", lambda _text: None)
+    monkeypatch.setattr("app.ingest.acount_embedding_input_tokens", AsyncMock(return_value=None))
 
     with patch(
         "app.ingest.analyze_document",

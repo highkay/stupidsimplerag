@@ -131,8 +131,8 @@ async def test_process_file_rechunks_when_embedding_budget_is_exceeded(monkeypat
     ):
         monkeypatch.setattr("app.ingest.get_embedding_input_token_budget", lambda: 1800)
         monkeypatch.setattr(
-            "app.ingest.count_embedding_input_tokens",
-            lambda text: max(1, len(text) // 2),
+            "app.ingest.acount_embedding_input_tokens",
+            AsyncMock(side_effect=lambda text: max(1, len(text) // 2)),
         )
         nodes = await process_file(
             "budget-rechunk.md",

@@ -14,7 +14,7 @@ from chonkie import TokenChunker
 from llama_index.core.schema import TextNode
 
 from app.embedding_budget import (
-    count_embedding_input_tokens,
+    acount_embedding_input_tokens,
     get_embedding_input_token_budget,
 )
 from app.models import LLMAnalysis
@@ -152,7 +152,7 @@ def _find_midpoint_split(text: str) -> int | None:
     return midpoint
 
 
-def _bounded_chunk_texts(
+async def _bounded_chunk_texts(
     *,
     filename: str,
     block_index: int,
@@ -164,7 +164,7 @@ def _bounded_chunk_texts(
 ) -> List[str]:
     token_budget = get_embedding_input_token_budget()
     full_text = f"{header_text}{chunk_text}"
-    token_count = count_embedding_input_tokens(full_text)
+    token_count = await acount_embedding_input_tokens(full_text)
     if token_count is None or token_count <= token_budget:
         return [chunk_text]
 
@@ -185,7 +185,7 @@ def _bounded_chunk_texts(
     while pending:
         current_text, current_size, current_overlap = pending.popleft()
         current_full_text = f"{header_text}{current_text}"
-        current_tokens = count_embedding_input_tokens(current_full_text)
+        current_tokens = await acount_embedding_input_tokens(current_full_text)
         if current_tokens is None or current_tokens <= token_budget:
             bounded.append(current_text)
             continue
@@ -607,7 +607,7 @@ async def process_file(
         )
         for chunk in block_chunker(block.text):
             chunk_text = getattr(chunk, "text", str(chunk))
-            for bounded_chunk_text in _bounded_chunk_texts(
+            for bounded_chunk_text in await _bounded_chunk_texts(
                 filename=filename,
                 block_index=block.block_index,
                 section_type=block.section_type,
