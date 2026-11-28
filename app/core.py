@@ -392,19 +392,26 @@ class OpenAICompatibleEmbedding(BaseEmbedding):
                 embeddings.append(single_data[0]["embedding"])
         return embeddings
 
-    async def _aembedding_request(self, inputs: List[str]) -> List[List[float]]:
+    async def _aembedding_batch(self, batch: List[str]) -> List[List[float]]:
+        data = await self._asend_embedding_request(batch)
+        if len(data) == len(batch):
+            return [item["embedding"] for item in data]
         embeddings: List[List[float]] = []
-        for batch in self._iter_input_batches(inputs):
-            data = await self._asend_embedding_request(batch)
-            if len(data) == len(batch):
-                embeddings.extend(item["embedding"] for item in data)
-                continue
-            for text in batch:
-                single_data = await self._asend_embedding_request([text])
-                if not single_data:
-                    raise ValueError("Embedding API returned empty response for single input")
-                embeddings.append(single_data[0]["embedding"])
+        for text in batch:
+            single_data = await self._asend_embedding_request([text])
+            if not single_data:
+                raise ValueError("Embedding API returned empty response for single input")
+            embeddings.append(single_data[0]["embedding"])
         return embeddings
+
+    async def _aembedding_request(self, inputs: List[str]) -> List[List[float]]:
+        # Dispatch every sub-batch concurrently; the request semaphore caps
+        # in-flight calls at EMBEDDING_CONCURRENCY. gather keeps result order
+        # aligned with the input order regardless of completion order.
+        batch_results = await asyncio.gather(
+            *(self._aembedding_batch(batch) for batch in self._iter_input_batches(inputs))
+        )
+        return [embedding for batch in batch_results for embedding in batch]
 
     def _get_query_embedding(self, query: str) -> List[float]:
         return self._embedding_request([self._prepare_query_input(query)])[0]

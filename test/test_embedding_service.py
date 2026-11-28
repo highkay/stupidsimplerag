@@ -128,6 +128,150 @@ async def test_openai_compatible_embedding_limits_async_request_concurrency(monk
     assert max_in_flight == 1
 
 
+class _FakeEmbeddingResponse:
+    def __init__(self, data: list[dict]):
+        self._data = data
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"data": self._data}
+
+
+def _build_embedding_model(monkeypatch, *, request_batch_size: int, concurrency: int):
+    monkeypatch.setattr(core, "EMBEDDING_REQUEST_BATCH_SIZE", request_batch_size)
+    monkeypatch.setattr(core, "EMBEDDING_CONCURRENCY", concurrency)
+    model = core.OpenAICompatibleEmbedding(
+        model="jina-embeddings-v5-text-small-retrieval",
+        api_key=None,
+        api_base="http://embedding:8080/v1",
+        dimensions=1024,
+    )
+    model._max_retries = 1
+    model._retry_backoff = 0.0
+    return model
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedding_dispatches_sub_batches_concurrently(monkeypatch):
+    request_batch_size = 4
+    concurrency = 2
+    model = _build_embedding_model(
+        monkeypatch, request_batch_size=request_batch_size, concurrency=concurrency
+    )
+    texts = [str(index) for index in range(12)]
+    batch_count = len(texts) // request_batch_size
+
+    in_flight = 0
+    max_in_flight = 0
+    completion_order: list[list[str]] = []
+    peak = asyncio.Event()
+
+    async def _fake_post(*args, **kwargs):
+        nonlocal in_flight, max_in_flight
+        inputs = kwargs["json"]["input"]
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= concurrency:
+            peak.set()
+        # no wall-clock sleeps: the gate releases once the semaphore admits
+        # the expected number of concurrent calls, and the per-batch yield
+        # counts deterministically invert completion order versus batch order
+        await peak.wait()
+        for _ in range(batch_count - (int(inputs[0]) // request_batch_size)):
+            await asyncio.sleep(0)
+        in_flight -= 1
+        completion_order.append(inputs)
+        return _FakeEmbeddingResponse([{"embedding": [float(text)]} for text in inputs])
+
+    monkeypatch.setattr(model._aclient, "post", _fake_post)
+
+    result = await asyncio.wait_for(model._aget_text_embeddings(texts), timeout=5)
+
+    assert max_in_flight == concurrency
+    assert result == [[float(index)] for index in range(12)]
+    assert [batch[0] for batch in completion_order] != ["0", "4", "8"]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedding_respects_sub_batch_concurrency_bound(monkeypatch):
+    model = _build_embedding_model(
+        monkeypatch, request_batch_size=4, concurrency=1
+    )
+    texts = [str(index) for index in range(12)]
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _fake_post(*args, **kwargs):
+        nonlocal in_flight, max_in_flight
+        inputs = kwargs["json"]["input"]
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        in_flight -= 1
+        return _FakeEmbeddingResponse([{"embedding": [float(text)]} for text in inputs])
+
+    monkeypatch.setattr(model._aclient, "post", _fake_post)
+
+    result = await model._aget_text_embeddings(texts)
+
+    assert max_in_flight == 1
+    assert result == [[float(index)] for index in range(12)]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedding_falls_back_to_per_item_on_count_mismatch(monkeypatch):
+    model = _build_embedding_model(
+        monkeypatch, request_batch_size=4, concurrency=2
+    )
+    calls: list[list[str]] = []
+
+    async def _fake_post(*args, **kwargs):
+        inputs = kwargs["json"]["input"]
+        calls.append(list(inputs))
+        # a provider that returns fewer vectors than inputs forces the fallback
+        response_inputs = inputs[:1] if len(inputs) > 1 else inputs
+        return _FakeEmbeddingResponse(
+            [{"embedding": [float(text)]} for text in response_inputs]
+        )
+
+    monkeypatch.setattr(model._aclient, "post", _fake_post)
+
+    result = await model._aget_text_embeddings(["1", "2", "3", "4"])
+
+    assert result == [[1.0], [2.0], [3.0], [4.0]]
+    assert calls == [["1", "2", "3", "4"], ["1"], ["2"], ["3"], ["4"]]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedding_propagates_single_sub_batch_failure(monkeypatch):
+    model = _build_embedding_model(
+        monkeypatch, request_batch_size=4, concurrency=2
+    )
+    model._max_retries = 2
+    texts = [str(index) for index in range(12)]
+    failed_attempts = 0
+
+    async def _fake_post(*args, **kwargs):
+        nonlocal failed_attempts
+        inputs = kwargs["json"]["input"]
+        if inputs[0] == "4":
+            failed_attempts += 1
+            raise httpx.ConnectError("embedding transport down")
+        return _FakeEmbeddingResponse([{"embedding": [float(text)]} for text in inputs])
+
+    monkeypatch.setattr(model._aclient, "post", _fake_post)
+
+    with pytest.raises(httpx.ConnectError):
+        await model._aget_text_embeddings(texts)
+
+    # retries are exhausted on the failing sub-batch and never silently dropped
+    assert failed_attempts == 2
+
+
 def test_init_embedding_model_uses_compat_client_when_prefixes_enabled(monkeypatch):
     monkeypatch.setattr(core, "embedding_query_prefix", "Query:")
     monkeypatch.setattr(core, "embedding_document_prefix", "Document:")
