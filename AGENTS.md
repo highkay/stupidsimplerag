@@ -70,6 +70,7 @@
 
 - 运维脚本
   - `offline_ingest.py`：离线递归入库与进度跟踪。
+  - `scripts/refresh_regression_fixtures.py`：只读滚动 Qdrant，刷新 grounding 回归 fixture。
   - `reset_qdrant.py`：危险重置集合。
 - `preload_models.py`：预下载 FastEmbed 稀疏模型。
 - `Dockerfile`：使用 BuildKit cache mount 缓存 `apt`、`pip` 与 FastEmbed 构建依赖；构建期默认从 `HF_ENDPOINT` 下载 BM42 到镜像内 `model_cache`，不依赖本地 `model_cache`。
@@ -117,8 +118,9 @@
 1. `POST /grounding/query`
 - 独立于 `/chat` 的结构化 grounding API。
 - 输入：单篇文档选择器（`doc_hash` 优先，或 `filename + scope`）+ 一组 `candidates[]`。
-- 输出：文档摘要、逐候选项 `relevance_tier/source_zone/source_reason/excerpts/candidate_brief`。
+- 输出：文档摘要、逐候选项 `relevance_tier/source_zone/source_reason/excerpts/candidate_brief`，响应顶层含 `rerank_degraded`。
 - `skip_rerank=true` 时仍可完全工作。
+- tier 判定：`title/body/qa` 中任一显式命中（含法定全称）时不会降为 `list_only`；旧数据中被误标为 appendix 的正文块按内容重新认定为正文证据；生成式股票短称在正文和附录都要求上下文词。
 - 候选数受 `GROUNDING_MAX_CANDIDATES`（默认 `50`）限制，超出抛 `ValueError`→400；候选在 `GROUNDING_CONCURRENCY`（默认 `4`）信号量下并行处理，结果顺序与输入一致。
 
 1. `POST /chat`
@@ -176,10 +178,13 @@
 - `heading_path`
 - `is_list_zone`
 - `is_qa_zone`
+- `pipeline_version`
 - `scope`（可选）
 
 补充：`_node_to_source()` 会从节点 metadata 显式回填 `scope` 到 `SourceItem.scope`；
 若节点无该字段则返回 `null`。
+补充：`app/core.py` 的 `_chunk_to_blocks()` 优先信任入库 payload 的 `section_type` / `is_list_zone`；
+仅当 payload 缺少这些字段时才用 `app/preprocess.py` 的启发式重新分区。
 补充：节点 ID 会纳入 `scope`，避免相同内容跨 scope 写入时冲突。
 
 ## 7. 环境变量（代码中实际读取）
@@ -238,6 +243,7 @@
 - `test/test_features_scope.py`：mock 测试（scope 与 LOD 路由行为）。
 - `test/test_embedding_service.py`：embedding 前缀与兼容客户端初始化测试。
 - `test/test_grounding.py`：grounding 请求/响应与新 metadata 测试。
+- `test/test_grounding_regression.py`：生产回归 fixture（7 样本）的 tier 与缺失样本测试。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
 - `test/test_api.py`：真实链路测试（依赖外部模型服务与 Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。
 - `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化缓存与测试环境隔离。

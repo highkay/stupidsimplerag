@@ -155,6 +155,9 @@ uvicorn app.main:app --reload
 - 与 `/chat` 独立，不返回自然语言问答，只返回结构化证据。
 - 文档定位优先级：`doc_hash + scope` -> `doc_hash` -> `filename + scope`。
 - 响应包含 `document` 与 `candidate_results[]`，后者含 `relevance_tier`、`source_zone`、`source_reason`、`excerpts`、`candidate_brief`。
+- 响应顶层含 `rerank_degraded`：任一候选的 rerank 调用降级（异常或无有效结果）时为 `true`，tier 仍由确定性规则给出。
+- tier 判定：`title/body/qa` 中任一显式命中（含法定全称）时不会降为 `list_only`；旧数据中被误标为 appendix 的正文块按内容重新认定为正文证据。只有真正的名单/附录命中才是 `list_only`。
+- 生成式股票短称（如「宁波银行」→「宁波」）需要上下文词才计入命中，正文与附录使用同一门禁。`风险`、`客户`、`订单` 这类泛词不再作为关系词。
 - 当前支持 `body_grounded`、`relation_grounded`、`list_only`、`not_found` 四类相关性层级。
 
 `/chat` 支持字段：
@@ -215,9 +218,9 @@ curl -X POST http://localhost:8000/chat \
 - `scope` 参与文档身份；同内容可在不同 scope 中并存。
 
 1.1 grounding metadata
-- `process_file()` 会额外写入 `doc_summary`、`section_type`、`section_order`、`block_index`、`chunk_index`、`heading_path`、`is_list_zone`、`is_qa_zone`。
+- `process_file()` 会额外写入 `doc_summary`、`section_type`、`section_order`、`block_index`、`chunk_index`、`heading_path`、`is_list_zone`、`is_qa_zone`、`pipeline_version`。
 - 这些字段服务于 `/grounding/query`，不会改变 `/chat` 与 `/chat/lod` 的请求/响应合同。
-- 当前切块不是“整篇文档固定 512 token 生切”。实现会先做 `split_document_blocks()` 语义分区，再对连续 `title/body` block 做合并，并按文档规模对正文 chunk 做自适应放大（默认 `512 -> 768 -> 1024 -> 1536 -> 3072`）；几十万字的超大正文会直接使用更大的 chunk 以降低 embedding 次数，而 `qa` / `appendix_list` / `appendix_table` 仍保持小块以保留 grounding 精度。
+- 当前切块不是“整篇文档固定 512 token 生切”。实现会先做 `split_document_blocks()` 语义分区，再对连续 `body` block 做合并（首个 `title` block 保留标签，避免标题被正文吞并），并按文档规模对正文 chunk 做自适应放大（默认 `512 -> 768 -> 1024 -> 1536 -> 3072`）；几十万字的超大正文会直接使用更大的 chunk 以降低 embedding 次数，而 `qa` / `appendix_list` / `appendix_table` 仍保持小块以保留 grounding 精度。
 - 当 embedding 后端暴露 `/tokenize`（例如自托管 `llama.cpp`）时，`process_file()` 会对大 chunk 做最终输入 token 准入检查；若拼上 `doc_summary` / `Tags` / `Document:` 前缀后仍超过预算，会在写入前递降 rechunk，避免把超长 node 直接打进 embedding 服务。
 - `analyze_document()` 的分析上下文采用 head+tail 窗口（上限 `INGEST_ANALYSIS_CHAR_LIMIT`，默认 `8000` 字符）：文档超过上限时保留头部 `LIMIT - min(2000, LIMIT//4)` 字符与尾部 `min(2000, LIMIT//4)` 字符，中间以 `...[中段内容省略]...` 占位，避免长文档只截头部导致文末名单/附录（相关标的、受益标的、股票池等 `APPENDIX_HINTS`）漏出摘要与关键词提取上下文。
 
@@ -309,6 +312,10 @@ curl -X POST http://localhost:8000/chat \
 3. `preload_models.py`
 - 提前下载 FastEmbed 稀疏模型到 `FASTEMBED_CACHE_PATH`。
 
+4. `scripts/refresh_regression_fixtures.py`
+- 只读滚动 Qdrant，把 7 个 grounding 回归样本的 chunk payload 写入 `test/fixtures/grounding_regression/`。
+- 支持 `--host`、`--port`、`--collection`、`--out-dir`、`--api-key`、`--https`，缺省从 `QDRANT_*` / `COLLECTION_NAME` 读取；0 点的样本写 `{"absent": true}` 标记。
+
 ## 测试
 
 ```bash
@@ -320,6 +327,7 @@ pytest -q
 - `test/test_features_scope.py`：Mock 测试（scope 透传、LOD 路由）。
 - `test/test_features_scope.py` 额外覆盖 scope 去重、文档列表与 scoped 删除行为。
 - `test/test_grounding.py`：独立 grounding 路由、分类结果与新 metadata 测试。
+- `test/test_grounding_regression.py`：读取生产回归 fixture，断言 6 篇文档的 tier 与缺失样本的 404 语义，覆盖 skip_rerank 两种模式。
 - `test/test_offline_ingest.py`：离线批量入库脚本的批次结果处理测试。
 - `test/test_qdrant_isolation.py`：导入期不依赖 Qdrant、惰性 store 初始化与测试环境隔离。
 - `test/test_api.py`：真实链路测试（依赖可用的 LLM/Embedding/Qdrant）；默认跳过，设置 `QDRANT_TEST_URL` 后启用。

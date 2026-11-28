@@ -26,7 +26,7 @@ from app.openai_utils import (
     is_retryable_exception,
 )
 from openai import APIStatusError
-from app.preprocess import BODY_SECTION_TYPES, LIST_SECTION_TYPES, PreprocessedBlock, split_document_blocks
+from app.preprocess import LIST_SECTION_TYPES, PreprocessedBlock, split_document_blocks
 from app.time_utils import now_in_app_tz
 from app.utils import extract_date_from_filename
 
@@ -78,6 +78,8 @@ def _build_analysis_context(text: str) -> str:
     tail_text = text[-tail_chars:]
     return f"{head}\n\n...[中段内容省略]...\n\n{tail_text}"
 
+
+PIPELINE_VERSION = 1
 
 DEFAULT_CHUNK_PLAN = (512, 50)
 MEDIUM_CHUNK_PLAN = (768, 64)
@@ -229,8 +231,8 @@ def _merge_chunkable_blocks(blocks: List[PreprocessedBlock]) -> List[Preprocesse
     current = blocks[0]
     for block in blocks[1:]:
         can_merge = (
-            current.section_type in BODY_SECTION_TYPES
-            and block.section_type in BODY_SECTION_TYPES
+            current.section_type == "body"
+            and block.section_type == "body"
             and current.heading_path == block.heading_path
         )
         if can_merge:
@@ -630,6 +632,7 @@ async def process_file(
                     "original_text": bounded_chunk_text,
                     "section_type": block.section_type,
                     "section_order": block.section_order,
+                    "pipeline_version": PIPELINE_VERSION,
                     "block_index": block.block_index,
                     "chunk_index": chunk_index,
                     "heading_path": block.heading_path,
