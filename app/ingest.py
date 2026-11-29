@@ -83,8 +83,6 @@ def _build_analysis_context(text: str) -> str:
     return f"{head}\n\n...[中段内容省略]...\n\n{tail_text}"
 
 
-PIPELINE_VERSION = 1
-
 DEFAULT_CHUNK_PLAN = (512, 50)
 MEDIUM_CHUNK_PLAN = (768, 64)
 LARGE_CHUNK_PLAN = (1024, 80)

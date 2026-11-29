@@ -122,10 +122,6 @@ def _build_counter() -> EmbeddingTokenCounter:
 _TOKEN_COUNTER = _build_counter()
 
 
-def count_embedding_input_tokens(text: str) -> Optional[int]:
-    return _TOKEN_COUNTER.count(text)
-
-
 async def acount_embedding_input_tokens(text: str) -> Optional[int]:
     return await _TOKEN_COUNTER.acount(text)
 
